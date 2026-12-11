@@ -8,19 +8,19 @@ die() { echo "host-setup: $*" >&2; exit 1; }
 have_docker() { command -v docker >/dev/null && docker compose version >/dev/null 2>&1; }
 
 if [ -f /etc/alpine-release ]; then
-  if ! have_docker; then
+  if ! have_docker || ! rc-service --exists docker; then
     echo "installing docker and docker compose (apk)"
     # docker is in the community repository
     sed -i -E 's|^#[[:space:]]*(http.*/community)[[:space:]]*$|\1|' /etc/apk/repositories
     apk update -q
-    apk add -q docker docker-cli-compose
+    apk add -q docker docker-cli-compose docker-openrc
   fi
   rc-update add docker default >/dev/null 2>&1 || true
   rc-update add local default >/dev/null 2>&1 || true
   mkdir -p /etc/local.d
   printf '#!/bin/sh\n/usr/local/bin/vdc-host addr restore\n' >/etc/local.d/vdc-addrs.start
   chmod 755 /etc/local.d/vdc-addrs.start
-  start_docker() { rc-service docker start >/dev/null 2>&1 || true; }
+  start_docker() { docker info >/dev/null 2>&1 || rc-service docker start; }
 elif command -v apt-get >/dev/null; then
   if ! have_docker; then
     echo "installing docker and docker compose (apt)"

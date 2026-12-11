@@ -1,0 +1,26 @@
+[
+  {
+    "name": "alpine-322",
+    "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/cloud/alpine-3.22.8-x86_64-bios-cloudinit-r0.qcow2",
+    "type": "cloud-init",
+    "user": "alpine",
+    "mem": 512,
+    "disk": "5G"
+  },
+  {
+    "name": "debian-12",
+    "url": "https://cloudfront.debian.net/cdimage/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2",
+    "type": "cloud-init",
+    "user": "debian",
+    "mem": 1024,
+    "disk": "10G"
+  },
+  {
+    "name": "ubuntu-2404",
+    "url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
+    "type": "cloud-init",
+    "user": "ubuntu",
+    "mem": 2048,
+    "disk": "10G"
+  }
+]

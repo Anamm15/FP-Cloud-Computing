@@ -7,6 +7,7 @@ vdc-host on pretend container hosts. Standard library only:
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -15,6 +16,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -434,6 +436,42 @@ class ContainerService(unittest.TestCase):
         j = self.wait(self.call("DELETE", "/lone", token="tok-b"), token="tok-b")
         self.assertTrue(any("did not answer" in line for line in j["log"]))
         self.assertEqual(self.call("GET", "/lone", token="tok-b")[0], 404)
+
+    def test_14_named_catalog_limits_and_validation(self):
+        directory = os.path.join(HERE, "..", "services", "catalog")
+        if not os.path.isfile(os.path.join(directory, "container-flavors.json")):
+            self.skipTest("service catalog is not present")
+        catalog = vc.load_catalog(directory)
+        spec = {"name": "catalog-web", "image": "nginx:alpine", "flavor": "ctr-micro"}
+        with patch.object(vc.Conf, "catalog", catalog):
+            _, cfg = self.call("GET", "/config")
+            self.assertEqual(cfg["catalog"], catalog)
+            for invalid in (dict(spec, flavor="unknown"), dict(spec, image="alpine:latest"), dict(spec, cpus=1)):
+                self.assertEqual(self.call("POST", "", invalid)[0], 422)
+            job = self.wait(self.call("POST", "", dict(spec, env={"GREETING": "unlogged-value"})))
+            _, c = self.call("GET", "/catalog-web")
+            self.assertEqual((c["flavor"], c["cpus"], c["mem_mb"]), ("ctr-micro", 0.25, 128))
+            args = host_state(c["address"])["containers"][c["name"]]["argv"]
+            self.assertEqual(args[args.index("--cpus") + 1], "0.25")
+            self.assertEqual(args[args.index("--memory") + 1], "128m")
+            self.assertFalse(any("unlogged-value" in line for line in job["log"]), job)
+            self.wait(self.call("DELETE", "/catalog-web"))
+
+class HostHelperTest(unittest.TestCase):
+    def test_exec_checks_and_forwards_argument_count(self):
+        helper = os.path.join(HERE, "host", "vdc-host")
+        with tempfile.TemporaryDirectory() as scratch:
+            docker = os.path.join(scratch, "docker")
+            with open(docker, "w") as f:
+                f.write('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            os.chmod(docker, 0o755)
+            env = dict(os.environ, PATH=scratch + os.pathsep + os.environ["PATH"])
+            result = subprocess.run([helper, "exec", "database", "pg_isready", "-h", "127.0.0.1"],
+                                    env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.splitlines(), ["exec", "database", "pg_isready", "-h", "127.0.0.1"])
+            missing = subprocess.run([helper, "exec", "database"], env=env, capture_output=True, text=True)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("exec NAME CMD...", missing.stderr)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,32 @@
+{
+  "student": {
+    "max_vms": 2,
+    "max_vcpus": 2,
+    "max_mem_mb": 1536,
+    "max_disk_gb": 15,
+    "max_tunnels": 0,
+    "max_ips": 0,
+    "max_ports": 2,
+    "max_floating_ips": 0
+  },
+  "developer": {
+    "max_vms": 3,
+    "max_vcpus": 4,
+    "max_mem_mb": 4096,
+    "max_disk_gb": 40,
+    "max_tunnels": 1,
+    "max_ips": 1,
+    "max_ports": 4,
+    "max_floating_ips": 0
+  },
+  "project": {
+    "max_vms": 5,
+    "max_vcpus": 6,
+    "max_mem_mb": 6144,
+    "max_disk_gb": 60,
+    "max_tunnels": 2,
+    "max_ips": 2,
+    "max_ports": 8,
+    "max_floating_ips": 1
+  }
+}

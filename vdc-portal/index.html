@@ -342,6 +342,13 @@ async function flavors(force) {
   if (!S.flavors || force) S.flavors = await api(P.flavors());
   return S.flavors;
 }
+async function serviceCatalog() {
+  try { return await api("/catalog.json"); }
+  catch (e) { if (e.status === 404) return null; throw e; }
+}
+function catalogChoices(entries, available) {
+  return entries ? entries.map(entry => available.find(item => item.name === entry.name)).filter(Boolean) : available;
+}
 function usageQ({since, tenant} = {}) {
   const q = [];
   if (since) q.push("since=" + enc(since));
@@ -502,7 +509,7 @@ function hbars(items, fmt = money) {          // items = [{label, v, href?}]
 }
 
 /* ---------------- modal: modal({title, body, ok, onOk(values) -> truthy keeps it open}) */
-function modal({title, body, ok = "Save", cancel = "Cancel", onOk, danger, wide}) {
+function modal({title, body, ok = "Save", cancel = "Cancel", onOk, setup, danger, wide}) {
   return new Promise(resolve => {
     const m = $("#modal");
     m.innerHTML = html`<div class="dlg ${wide ? "wide" : ""}"><form novalidate><div class="dh">${title}</div>
@@ -527,6 +534,7 @@ function modal({title, body, ok = "Save", cancel = "Cancel", onOk, danger, wide}
         close(r === undefined ? true : r);
       } catch (ex) { err.textContent = ex.message; err.classList.remove("hidden"); sb.disabled = false; }
     };
+    if (setup) setup(f);
     const first = $("input:not([type=hidden]):not([type=checkbox]):not([type=radio]),textarea,select", m);
     if (first) first.focus();
   });
@@ -895,37 +903,57 @@ async function vmDetail({name}) {
 }
 
 /* ---- create a VM (consumer): a form with live cost and the equivalent REST request */
+function vmQuotaLimits({quota: q, usage: u}, f) {
+  return [
+    u.vms + 1 > q.max_vms && "VM quota",
+    u.vcpus + f.vcpus > q.max_vcpus && "vCPU quota",
+    u.mem_mb + f.mem_mb > q.max_mem_mb && "RAM quota",
+    u.disk_gb + f.disk_gb > q.max_disk_gb && "disk quota",
+  ].filter(Boolean).join(", ");
+}
+function imageFitsFlavor(image, flavor) {
+  const disk = Number(image.disk.slice(0, -1)) / (image.disk.endsWith("M") ? 1024 : 1);
+  return flavor.mem_mb >= image.mem_mb && flavor.disk_gb >= disk;
+}
 async function vmCreate() {
   S.holdRefresh = true;
-  const [me, imgs, fl, net] = await Promise.all([api("/tenant/me"), api("/tenant/images"), flavors(true), soft(api("/tenant/network"))]);
+  const [me, images, types, net, catalog] = await Promise.all([
+    api("/tenant/me"), api("/tenant/images"), flavors(true), soft(api("/tenant/network")), serviceCatalog(),
+  ]);
+  const imgs = catalogChoices(catalog?.images, images);
+  const fl = catalogChoices(catalog?.flavors, types);
   const nextFree = failed(net) ? "" : (net.allocations.find(a => a.next_free) || {}).ip || "";
   const q = me.quota, u = me.usage;
-  const blocked = f => {
-    const why = [];
-    if (u.vms + 1 > q.max_vms) why.push("VM quota");
-    if (u.vcpus + f.vcpus > q.max_vcpus) why.push("vCPU quota");
-    if (u.mem_mb + f.mem_mb > q.max_mem_mb) why.push("RAM quota");
-    if (u.disk_gb + f.disk_gb > q.max_disk_gb) why.push("disk quota");
-    return why.join(", ");
-  };
   S.create = {me, imgs, fl};
-  const firstOk = fl.find(f => !blocked(f));
-  const img0 = imgs.find(i => i.name === "cirros") || imgs[0];
+  const withinQuota = fl.filter(f => !vmQuotaLimits(me, f));
+  const firstOk = withinQuota.find(f => imgs.some(i => imageFitsFlavor(i, f)));
+  const img0 = firstOk && imgs.find(i => imageFitsFlavor(i, firstOk));
+  let availability = "";
+  if (!fl.length || !imgs.length) {
+    availability = note("No machine types or boot images are available. Ask the provider to register the service catalog.", "warn");
+  } else if (!withinQuota.length) {
+    availability = note(html`<b>No machine type fits the quota of ${me.name}.</b> ${u.vms}/${q.max_vms} VMs, ${u.vcpus}/${q.max_vcpus} vCPUs,
+      ${mem(u.mem_mb)}/${mem(q.max_mem_mb)} RAM in use. Stopped VMs still count.`, "warn");
+  } else if (!firstOk) {
+    availability = note("No boot image fits a machine type within your remaining quota.", "warn");
+  }
   return html`${pageHead("Create an instance", "", html`<a href="#/vms">VM instances</a> › create`)}
-  ${firstOk ? "" : note(html`<b>The quota of ${me.name} is used up</b> (${u.vms}/${q.max_vms} VMs, ${u.vcpus}/${q.max_vcpus} vCPUs, ${mem(u.mem_mb)}/${mem(q.max_mem_mb)} RAM).
-    Delete a VM you no longer need, or ask the provider for a larger quota. Stopped VMs still count.`, "warn")}
+  ${availability}
   <div class="cols"><form id="vmform" autocomplete="off"><div class="card">
-    <div class="f"><label>Name</label><input type="text" name="name" placeholder="e.g. web1" data-change="vmform">
+    <div class="f"><label for="vm-name">Name</label><input id="vm-name" type="text" name="name" placeholder="e.g. web1">
       <div class="hint">Lowercase letters, digits and dashes, starting with a letter, at most 16 characters. Names are unique in the whole cluster.</div></div>
-    <div class="f"><span class="flabel">Machine type</span><div class="opts">${fl.map(f => { const why = blocked(f); return html`
-      <label class="opt ${why ? "dis" : ""}"><input type="radio" name="flavor" value="${f.name}" ${f === firstOk ? "checked" : ""} ${why ? "disabled" : ""} data-change="vmform">
+    <div class="f"><span class="flabel">Machine type</span><div class="opts">${fl.map(f => {
+      const limits = vmQuotaLimits(me, f), why = limits ? "Exceeds " + limits : imgs.some(i => imageFitsFlavor(i, f)) ? "" : "No compatible boot image";
+      return html`<label class="opt ${why ? "dis" : ""}"><input type="radio" name="flavor" value="${f.name}" ${f === firstOk ? "checked" : ""} ${why ? "disabled" : ""}>
       <b>${f.name}</b><span class="small">${f.vcpus} vCPU · ${mem(f.mem_mb)} · ${f.disk_gb} GB</span>
-      <div class="small muted nowrap">${rate(f.price_per_hour)} / hour</div><div class="small muted nowrap">≈ ${money(f.price_per_hour * HOURS_PER_MONTH)} / month</div>${why ? html`<div class="why">exceeds ${why}</div>` : ""}</label>`; })}</div></div>
-    <div class="f"><span class="flabel">Boot image</span><div class="opts">${imgs.map(i => html`
-      <label class="opt"><input type="radio" name="image" value="${i.name}" ${i === img0 ? "checked" : ""} data-change="vmform">
-      <b>${i.name}</b><span class="small">${i.type} · login <code>${i.user}</code></span><div class="small muted">needs ≥ ${mem(i.mem_mb)} RAM · disk ${i.disk}</div></label>`)}</div></div>
+      <div class="small muted nowrap">${rate(f.price_per_hour)} / hour</div><div class="small muted nowrap">≈ ${money(f.price_per_hour * HOURS_PER_MONTH)} / month</div>${why ? html`<div class="why">${why}</div>` : ""}</label>`; })}</div></div>
+    <div class="f"><span class="flabel">Boot image</span><div class="opts">${imgs.map(i => {
+      const unavailable = !withinQuota.some(f => imageFitsFlavor(i, f));
+      return html`<label class="opt ${unavailable ? "dis" : ""}"><input type="radio" name="image" value="${i.name}" ${i === img0 ? "checked" : ""} ${unavailable ? "disabled" : ""}>
+      <b>${i.name}</b><span class="small">${i.type} · login <code>${i.user}</code></span><div class="small muted">needs ≥ ${mem(i.mem_mb)} RAM · disk ${i.disk}</div>
+      ${unavailable ? html`<div class="why">No compatible machine type within quota</div>` : ""}</label>`; })}</div></div>
     <details><summary class="flabel" style="cursor:pointer;display:inline">Networking (optional)</summary>
-      <div class="f" style="margin-top:10px"><label>Internal IP</label><input type="text" name="ip" placeholder="${nextFree ? "automatic: " + nextFree : "automatic"}" data-change="vmform">
+      <div class="f" style="margin-top:10px"><label for="vm-ip">Internal IP</label><input id="vm-ip" type="text" name="ip" placeholder="${nextFree ? "automatic: " + nextFree : "automatic"}">
       <div class="hint">Leave empty: the hub gives the next free address of ${me.subnet}. Gateway ${me.gateway}.</div></div></details>
     <div class="merr hidden" id="vmerr" style="color:var(--err);background:var(--err-l);padding:8px 12px;border-radius:4px;margin:12px 0"></div>
     <div style="display:flex;gap:8px;margin-top:16px"><button class="btn pri" type="submit" ${firstOk ? "" : "disabled"}>Create</button><a class="btn flat" href="#/vms">Cancel</a></div>
@@ -936,37 +964,52 @@ async function vmCreate() {
     <div class="card"><h2>Quota after this VM</h2><div id="qafter"></div></div>
     <div class="card"><details class="eq"><summary>Equivalent REST request</summary><pre class="code" id="eqrest"></pre></details></div></div></div>`;
 }
-vmCreate.after = () => { $("#vmform").addEventListener("input", vmFormUpdate); vmFormUpdate();
+vmCreate.after = () => {
+  $("#vmform").addEventListener("input", e => vmFormUpdate(e.target.name));
+  vmFormUpdate();
   $("#vmform").onsubmit = async e => {
     e.preventDefault();
     const b = vmBody(), err = $("#vmerr"), sb = $("button[type=submit]", e.target);
     if (!/^[a-z][a-z0-9-]{0,15}$/.test(b.name || "")) { err.textContent = "Give the VM a valid name."; err.classList.remove("hidden"); return; }
+    if (!b.flavor || !b.image || sb.disabled) return;
+    e.target.setAttribute("aria-busy", "true");
     sb.disabled = true; err.classList.add("hidden");
     try { const acc = await api("/tenant/vms", {method: "POST", body: b}); track(acc, `Create ${b.name}`); S.holdRefresh = false; location.hash = "#/vms"; }
-    catch (ex) { err.textContent = ex.message; err.classList.remove("hidden"); sb.disabled = false; }
+    catch (ex) {
+      e.target.removeAttribute("aria-busy");
+      err.textContent = ex.message; err.classList.remove("hidden");
+      if (e.target.isConnected) vmFormUpdate();
+    }
   };
 };
-ACT.vmform = () => vmFormUpdate();
 function vmBody() {
   const v = Object.fromEntries(new FormData($("#vmform")));
   const b = {name: (v.name || "").trim(), flavor: v.flavor, image: v.image};
   if ((v.ip || "").trim()) b.ip = v.ip.trim();
   return b;
 }
-function vmFormUpdate() {
-  if (!$("#vmform")) return;
-  const b = vmBody(), {me, fl, imgs} = S.create, f = fl.find(x => x.name === b.flavor), img = imgs.find(i => i.name === b.image);
-  $$("#vmform input[name=flavor]").forEach(r => {
-    const fx = fl.find(x => x.name === r.value), small = img && fx && img.mem_mb > fx.mem_mb;
-    const card = r.closest(".opt"); card.title = small ? `image ${img.name} needs ${img.mem_mb} MB` : "";
-    card.style.outline = small ? "2px dashed var(--err)" : "";
-  });
+function vmFormUpdate(changed) {
+  const {me, fl, imgs} = S.create;
+  const form = $("#vmform");
+  const b0 = vmBody();
+  const f0 = fl.find(f => f.name === b0.flavor), img0 = imgs.find(i => i.name === b0.image);
+  if (f0 && img0 && !imageFitsFlavor(img0, f0)) {
+    if (changed === "image") {
+      const next = fl.find(f => !vmQuotaLimits(me, f) && imageFitsFlavor(img0, f));
+      if (next) $$("input[name=flavor]", form).find(r => r.value === next.name).checked = true;
+    } else if (changed === "flavor") {
+      const next = imgs.find(i => imageFitsFlavor(i, f0));
+      if (next) $$("input[name=image]", form).find(r => r.value === next.name).checked = true;
+    }
+  }
+  const b = vmBody(), f = fl.find(f => f.name === b.flavor), img = imgs.find(i => i.name === b.image);
+  const ready = f && img && imageFitsFlavor(img, f);
+  $("button[type=submit]", form).disabled = !ready || form.hasAttribute("aria-busy");
   $("#est").textContent = f ? money(f.price_per_hour * HOURS_PER_MONTH) : "—";
   $("#esth").textContent = f ? `${rate(f.price_per_hour)} per hour · ${f.vcpus} vCPU, ${mem(f.mem_mb)}` : "";
   const q = me.quota, u = me.usage, add = f || {vcpus: 0, mem_mb: 0, disk_gb: 0};
-  $("#qafter").innerHTML = html`${quotaBar("VMs", u.vms + 1, q.max_vms)}${quotaBar("vCPUs", u.vcpus + add.vcpus, q.max_vcpus)}
-    ${quotaBar("RAM", u.mem_mb + add.mem_mb, q.max_mem_mb, mem)}${quotaBar("Disk", u.disk_gb + add.disk_gb, q.max_disk_gb, x => x + " GB")}
-    ${img && f && img.mem_mb > f.mem_mb ? note(`Image ${img.name} needs ${mem(img.mem_mb)}; ${f.name} has ${mem(f.mem_mb)}.`, "err") : ""}`.s;
+  $("#qafter").innerHTML = html`${quotaBar("VMs", u.vms + (ready ? 1 : 0), q.max_vms)}${quotaBar("vCPUs", u.vcpus + add.vcpus, q.max_vcpus)}
+    ${quotaBar("RAM", u.mem_mb + add.mem_mb, q.max_mem_mb, mem)}${quotaBar("Disk", u.disk_gb + add.disk_gb, q.max_disk_gb, x => x + " GB")}`.s;
   const body = JSON.stringify(b);
   $("#eqrest").textContent = `POST /tenant/vms\nContent-Type: application/json\n\n${JSON.stringify(b, null, 2)}\n\n# with curl\ncurl -s -H "Authorization: Bearer $TOKEN" \\\n  -H 'Content-Type: application/json' \\\n  -X POST ${apiUrl("/tenant/vms")} -d '${body}'\n# → 202 {"job": "...", "status_url": "/tenant/jobs/..."}`;
 }
@@ -974,8 +1017,8 @@ function vmFormUpdate() {
 /* ================================================================= dashboards */
 async function dashConsumer() {
   const mtd = monthRange(0);
-  const [me, vms, use, fl, jobs, ad] = await Promise.all([api("/tenant/me"), soft(api("/tenant/vms?state=true")),
-    soft(api(usageQ({since: mtd.since}))), flavors(), soft(api("/tenant/jobs?limit=6")), soft(addonUsage({since: mtd.since}))]);
+  const [me, vms, use, fl, jobs, ad, catalog] = await Promise.all([api("/tenant/me"), soft(api("/tenant/vms?state=true")),
+    soft(api(usageQ({since: mtd.since}))), flavors(), soft(api("/tenant/jobs?limit=6")), soft(addonUsage({since: mtd.since})), soft(serviceCatalog())]);
   const q = me.quota, u = me.usage, A = addonOk(ad);
   const running = failed(vms) ? [] : vms.filter(v => vmState(v) === "running");
   const rateNow = sum(running, v => (flavorOf(v.flavor) || {}).price_per_hour) + (A ? A.rate_per_hour : 0);
@@ -991,7 +1034,7 @@ async function dashConsumer() {
       <div><div class="stat">${vms.filter(v => vmState(v) === "shut off").length}</div><div class="muted small">stopped</div></div></div>
       <div style="margin-top:12px">${vms.slice(0, 5).map(v => html`<div class="qrow" style="padding:4px 0"><a href="#/vms/${enc(v.name)}">${v.name}</a>${st(vmState(v))}</div>`)}</div>
       <a href="#/vms" class="small">All VM instances →</a>`}</div>
-    <div class="card"><h2>Quota</h2>${quotaBar("VMs", u.vms, q.max_vms)}${quotaBar("vCPUs", u.vcpus, q.max_vcpus)}
+    <div class="card"><h2>Quota</h2>${catalog?.quotas ? kv([["Quota plan", cap(quotaPlanOf(catalog, q) || "custom")]]) : ""}${quotaBar("VMs", u.vms, q.max_vms)}${quotaBar("vCPUs", u.vcpus, q.max_vcpus)}
       ${quotaBar("RAM", u.mem_mb, q.max_mem_mb, mem)}${quotaBar("Disk", u.disk_gb, q.max_disk_gb, x => x + " GB")}${quotaBar("Tunnels", u.tunnels, q.max_tunnels)}
       ${edgeQuota(u, q)}<div class="small muted">Set by the provider. Ask them for more.</div></div>
     <div class="card"><h2>Billing</h2><div class="muted small">${mtd.label}, so far</div><div class="stat">${money(cost)}</div>
@@ -1161,7 +1204,8 @@ ACT["tunnel-close"] = async d => {
 
 /* ================================================================= catalog: images, machine types */
 async function imagesPage() {
-  const imgs = await api(P.images());
+  const [available, catalog] = await Promise.all([api(P.images()), isCons() ? serviceCatalog() : null]);
+  const imgs = catalogChoices(catalog?.images, available);
   return html`${pageHead("Images", isProv() ? btn("Import image", "image-add", {icon: "import"}) : "", "Compute")}
     ${isProv() ? note("Importing downloads a cloud image (qcow2) onto the hub. cloud-init images use NoCloud seeds; CirrOS reads the same JSON meta-data.") : ""}
     ${tcard("", "", table([{h: "Name", f: i => html`<b>${i.name}</b>`}, {h: "Type", f: i => i.type}, {h: "Login user", f: i => html`<code>${i.user}</code>`},
@@ -1285,21 +1329,66 @@ ACT["user-del"] = async d => {
 };
 
 /* ================================================================= tenants (provider) */
-function tenantsTable(ts, costs = {}) {
+const QUOTA_FIELDS = [
+  [["max_vms", "VMs"], ["max_vcpus", "vCPUs"], ["max_tunnels", "Tunnels"]],
+  [["max_mem_mb", "RAM (MB)"], ["max_disk_gb", "Disk (GB)"]],
+  [["max_floating_ips", "Floating IPs"], ["max_ports", "Campus ports"], ["max_ips", "Extra addresses"]],
+];
+function quotaPlanOf(catalog, quota) {
+  return Object.entries(catalog?.quotas || {}).find(([, limits]) =>
+    QUOTA_FIELDS.flat().every(([key]) => quota[key] === limits[key])
+  )?.[0];
+}
+function quotaFields(quota, readonly = false) {
+  const rows = QUOTA_FIELDS.map(row => row.filter(([key]) => !quota || key in quota)).filter(row => row.length);
+  return html`${rows.map(row => html`<div class="f row">
+    ${row.map(([key, label]) => html`<div><label class="flabel" for="quota-${key}">${label}</label>
+      <input class="inp" id="quota-${key}" type="number" name="${key}" min="0" value="${quota?.[key] ?? ""}" ${readonly ? "readonly" : ""}></div>`)}</div>`)}`;
+}
+function quotaPlanForm(plans, selected, custom) {
+  return html`<div class="f"><label for="quota-plan">Quota plan</label><select id="quota-plan" name="quota_plan">
+    ${Object.keys(plans).map(name => html`<option value="${name}" ${name === selected ? "selected" : ""}>${cap(name)}</option>`)}
+    ${custom ? html`<option value="" ${selected ? "" : "selected"}>Custom</option>` : ""}</select></div>
+    <div data-quota-limits>${quotaFields(selected ? plans[selected] : custom, !!selected)}</div>`;
+}
+function connectQuotaPlan(form, plans, custom) {
+  const select = form.elements.quota_plan;
+  select.addEventListener("change", () => {
+    const limits = plans[select.value];
+    $("[data-quota-limits]", form).innerHTML = quotaFields(limits || custom, !!limits).s;
+  });
+}
+function quotaFromForm(values, plans) {
+  if (values.quota_plan) return plans[values.quota_plan];
+  const entries = QUOTA_FIELDS.flat().filter(([key]) => values[key] !== undefined && values[key] !== "");
+  if (!entries.length && values.quota_plan === undefined) return undefined;
+  const quota = Object.fromEntries(entries.map(([key]) => [key, Number(values[key])]));
+  if (["max_vms", "max_vcpus", "max_mem_mb", "max_disk_gb"].some(key => !(key in quota))) {
+    throw new Error("Give VMs, vCPUs, RAM and disk for a custom quota.");
+  }
+  if (Object.values(quota).some(n => !Number.isInteger(n) || n < 0)) {
+    throw new Error("Quota limits must be non-negative whole numbers.");
+  }
+  return quota;
+}
+function tenantsTable(ts, costs = {}, catalog) {
   return table([{h: "Tenant", f: t => html`<a href="#/tenants/${enc(t.name)}"><b>${t.name}</b></a><div class="small muted">${t.display_name}</div>`},
+    catalog?.quotas && {h: "Quota plan", f: t => cap(quotaPlanOf(catalog, t.quota) || "custom")},
     {h: "VNI", cls: "right", f: t => t.vni}, {h: "Subnet", f: t => html`<span class="mono">${t.subnet}</span>`},
     {h: "Internet", f: t => t.internet ? pill("on", "ok") : pill("off")},
     {h: "VMs", f: t => `${t.usage.vms} / ${t.quota.max_vms}`}, {h: "vCPUs", f: t => `${t.usage.vcpus} / ${t.quota.max_vcpus}`},
     {h: "RAM", f: t => `${mem(t.usage.mem_mb)} / ${mem(t.quota.max_mem_mb)}`},
-    {h: "This month", cls: "right", f: t => money(costs[t.name] || 0)}], ts, {empty: html`No tenants yet. ${btn("Onboard a tenant", "tenant-new", {icon: "add", cls: "sm"})}`});
+    {h: "This month", cls: "right", f: t => money(costs[t.name] || 0)}].filter(Boolean), ts, {empty: html`No tenants yet. ${btn("Onboard a tenant", "tenant-new", {icon: "add", cls: "sm"})}`});
 }
 async function tenantsPage() {
-  const [ts, use] = await Promise.all([api("/provider/tenants"), soft(api(usageQ({since: monthRange(0).since})))]);
+  const [ts, use, catalog] = await Promise.all([api("/provider/tenants"), soft(api(usageQ({since: monthRange(0).since}))), soft(serviceCatalog())]);
   const costs = {};
   if (!failed(use)) use.lines.forEach(l => costs[l.tenant] = (costs[l.tenant] || 0) + l.cost);
-  return html`${pageHead("Tenants", btn("Onboard tenant", "tenant-new", {icon: "add"}), "Customers")}${tcard("", "", tenantsTable(ts, costs))}`;
+  return html`${pageHead("Tenants", btn("Onboard tenant", "tenant-new", {icon: "add"}), "Customers")}${tcard("", "", tenantsTable(ts, costs, catalog))}`;
 }
 ACT["tenant-new"] = async () => {
+  const catalog = await serviceCatalog(), plans = catalog?.quotas;
+  const initial = plans && (Object.hasOwn(plans, "student") ? "student" : Object.keys(plans)[0]);
   const t = await modal({title: "Onboard a tenant", ok: "Onboard", wide: true, body: html`
     <div class="f row"><div><label class="flabel">Name</label><input class="inp" type="text" name="name" placeholder="tenant-c" required></div>
       <div><label class="flabel">Display name</label><input class="inp" type="text" name="display_name" placeholder="Group C, Cloud Computing 2026"></div></div>
@@ -1308,30 +1397,25 @@ ACT["tenant-new"] = async () => {
     <div class="f row"><div><label class="flabel">VNI</label><input class="inp" type="number" name="vni" placeholder="next free"></div>
       <div><label class="flabel">Subnet</label><input class="inp" type="text" name="subnet" placeholder="10.&lt;vni&gt;.20.0/24"></div></div>
     <label class="chk"><input type="checkbox" name="internet" checked>Internet access for guests (NAT through the hub)</label>
-    <details><summary class="flabel" style="cursor:pointer;display:inline">Quota (empty: the default quota)</summary>
-      <div class="f row" style="margin-top:10px"><div><label class="flabel">VMs</label><input class="inp" type="number" name="max_vms"></div>
-        <div><label class="flabel">vCPUs</label><input class="inp" type="number" name="max_vcpus"></div><div><label class="flabel">RAM (MB)</label><input class="inp" type="number" name="max_mem_mb"></div>
-        <div><label class="flabel">Disk (GB)</label><input class="inp" type="number" name="max_disk_gb"></div><div><label class="flabel">Tunnels</label><input class="inp" type="number" name="max_tunnels"></div></div></details>`,
+    ${initial ? quotaPlanForm(plans, initial) : html`<details><summary class="flabel">Quota (empty: the default quota)</summary>${quotaFields()}</details>`}`,
+    setup: initial ? form => connectQuotaPlan(form, plans) : undefined,
     onOk: async v => {
       const b = {name: v.name.trim(), display_name: v.display_name.trim(), admin_username: v.admin_username.trim(), admin_password: v.admin_password, internet: v.internet};
       if (v.vni) b.vni = +v.vni; if (v.subnet) b.subnet = v.subnet.trim();
-      const qk = ["max_vms", "max_vcpus", "max_mem_mb", "max_disk_gb", "max_tunnels"];
-      if (qk.some(k => v[k])) {
-        if (!qk.slice(0, 4).every(k => v[k])) throw new Error("give VMs, vCPUs, RAM and disk for a custom quota, or leave all empty");
-        b.quota = Object.fromEntries(qk.filter(k => v[k]).map(k => [k, +v[k]]));
-      }
+      b.quota = quotaFromForm(v, plans);
       const t = await api("/provider/tenants", {method: "POST", body: b});
       return {t, user: b.admin_username, pw: b.admin_password};
     }});
   if (t) {
     await modal({title: `Tenant ${t.t.name} is ready`, ok: "", cancel: "Close", body: html`${note("Give these to the tenant admin. The password is not shown again.")}
-      ${kv([["Console", copyLine(location.origin + "/")], ["Username", copyLine(t.user)], ["Password", copyLine(t.pw)], ["VNI", t.t.vni], ["Subnet", t.t.subnet]])}`});
+      ${kv([["Console", copyLine(location.origin + "/")], ["Username", copyLine(t.user)], ["Password", copyLine(t.pw)],
+        initial && ["Quota plan", cap(quotaPlanOf(catalog, t.t.quota) || "custom")], ["VNI", t.t.vni], ["Subnet", t.t.subnet]])}`});
     location.hash = "#/tenants/" + enc(t.t.name);
   }
 };
 async function tenantDetail({name}) {
-  const [t, vms, keys, use, users] = await Promise.all([api(`/provider/tenants/${enc(name)}`), soft(api(`/provider/vms?state=true&tenant=${enc(name)}`)),
-    soft(api(`/provider/tenants/${enc(name)}/keys`)), soft(api(usageQ({since: monthRange(0).since, tenant: name}))), soft(api("/provider/users"))]);
+  const [t, vms, keys, use, users, catalog] = await Promise.all([api(`/provider/tenants/${enc(name)}`), soft(api(`/provider/vms?state=true&tenant=${enc(name)}`)),
+    soft(api(`/provider/tenants/${enc(name)}/keys`)), soft(api(usageQ({since: monthRange(0).since, tenant: name}))), soft(api("/provider/users")), soft(serviceCatalog())]);
   await flavors();
   const q = t.quota, u = t.usage;
   const members = failed(users) ? [] : users.filter(x => x.tenant === name);
@@ -1343,7 +1427,7 @@ async function tenantDetail({name}) {
   <div class="grid">
     <div class="card"><h2>Network</h2>${kv([["Display name", t.display_name], ["VNI", t.vni], ["Subnet", html`<span class="mono">${t.subnet}</span>`],
       ["Gateway", html`<span class="mono">${t.gateway}</span>`], ["Internet", t.internet ? pill("on", "ok") : pill("off")], ["Jump user", html`<code>${t.jump_user}</code>`], ["Onboarded", dt(t.created)]])}</div>
-    <div class="card"><h2>Quota (contract)</h2>${quotaBar("VMs", u.vms, q.max_vms)}${quotaBar("vCPUs", u.vcpus, q.max_vcpus)}
+    <div class="card"><h2>Quota (contract)</h2>${catalog?.quotas ? kv([["Quota plan", cap(quotaPlanOf(catalog, q) || "custom")]]) : ""}${quotaBar("VMs", u.vms, q.max_vms)}${quotaBar("vCPUs", u.vcpus, q.max_vcpus)}
       ${quotaBar("RAM", u.mem_mb, q.max_mem_mb, mem)}${quotaBar("Disk", u.disk_gb, q.max_disk_gb, x => x + " GB")}${quotaBar("Tunnels", u.tunnels, q.max_tunnels)}${edgeQuota(u, q)}</div>
     <div class="card"><h2>This month</h2><div class="stat">${failed(use) ? "—" : money(use.total_cost)}</div>
       <div class="muted small">${failed(use) ? use.__error : `${num(sum(use.lines, l => l.vm_hours))} VM hours`}</div>
@@ -1369,16 +1453,15 @@ ACT["tenant-net"] = async d => {
 };
 ACT["tenant-quota"] = async d => {
   const q = S.tenant.quota;
+  const catalog = await serviceCatalog(), plans = catalog?.quotas;
   if (await modal({title: `Quota of ${d.name}`, body: html`${note("Checked on every new VM. Lowering it below current usage stops new VMs; nothing running is touched.")}
-    <div class="f row"><div><label class="flabel">VMs</label><input class="inp" type="number" name="max_vms" min="0" value="${q.max_vms}"></div>
-      <div><label class="flabel">vCPUs</label><input class="inp" type="number" name="max_vcpus" min="0" value="${q.max_vcpus}"></div>
-      <div><label class="flabel">Tunnels</label><input class="inp" type="number" name="max_tunnels" min="0" value="${q.max_tunnels}"></div></div>
-    <div class="f row"><div><label class="flabel">RAM (MB)</label><input class="inp" type="number" name="max_mem_mb" min="0" value="${q.max_mem_mb}"></div>
-      <div><label class="flabel">Disk (GB)</label><input class="inp" type="number" name="max_disk_gb" min="0" value="${q.max_disk_gb}"></div></div>
-    ${q.max_ports === undefined ? "" : html`<div class="f row"><div><label class="flabel">Floating IPs</label><input class="inp" type="number" name="max_floating_ips" min="0" value="${q.max_floating_ips}"></div>
-      <div><label class="flabel">Campus ports</label><input class="inp" type="number" name="max_ports" min="0" value="${q.max_ports}"></div>
-      <div><label class="flabel">Extra addresses</label><input class="inp" type="number" name="max_ips" min="0" value="${q.max_ips}"></div></div>`}`,
-    onOk: v => api(`/provider/tenants/${enc(d.name)}/quota`, {method: "PUT", body: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, +x]))})})) { toast("Quota saved"); route(true); }
+    ${plans ? quotaPlanForm(plans, quotaPlanOf(catalog, q), q) : quotaFields(q)}`,
+    setup: plans ? form => connectQuotaPlan(form, plans, q) : undefined,
+    onOk: v => {
+      const quota = quotaFromForm(v, plans);
+      if (!quota || Object.keys(q).some(key => !(key in quota))) throw new Error("Fill in all quota limits.");
+      return api(`/provider/tenants/${enc(d.name)}/quota`, {method: "PUT", body: quota});
+    }})) { toast("Quota saved"); route(true); }
 };
 ACT["tenant-del"] = async d => {
   if (!await typedConfirm(`Off-board ${d.name}?`, "Removes the tenant's network on the hub, its users and keys. Refused while it still has VMs.", d.name, "Off-board")) return;
@@ -1714,7 +1797,8 @@ function addonPriceTable(defs) {
     {h: "Price", cls: "right", f: m => `${rate(m.price)} / ${m.unit}`}], defs.metrics, {empty: "No additional metrics."}));
 }
 async function pricingPage() {
-  const [fl, defs] = await Promise.all([flavors(true), addonDefs()]);
+  const [available, defs, catalog] = await Promise.all([flavors(true), addonDefs(), isCons() ? serviceCatalog() : null]);
+  const fl = catalogChoices(catalog?.flavors, available);
   return html`${pageHead("Pricing", "", "Billing")}${note("The price list of this cloud, set by the provider. VM hours: you pay per running hour; stopped VMs cost nothing.")}
     ${tcard("Machine types", "", table(flavorCols(false), fl))}${defs ? addonPriceTable(defs) : ""}`;
 }
@@ -1797,7 +1881,7 @@ async function containersPage(_, q) {
   const cols = [{h: "Status", f: c => st(ctrState(c))},
     {h: "Name", f: c => html`<b>${c.name}</b>${c.error ? html`<div class="small" style="color:var(--err)">${c.error}</div>` : ""}`},
     !isCons() && {h: "Tenant", f: c => c.tenant}, {h: "Image", f: c => html`<span class="mono small">${c.image}</span>`},
-    {h: "Host", f: c => c.host || "—"}, {h: "Size", f: c => html`${num(c.cpus)} vCPU · ${mem(c.mem_mb)}`},
+    {h: "Host", f: c => c.host || "—"}, {h: "Size", f: c => html`${c.flavor ? html`<b>${c.flavor}</b><br>` : ""}${num(c.cpus)} vCPU · ${mem(c.mem_mb)}`},
     {h: "Reach it", f: ctrReach}, {h: "", cls: "act", f: ctrActions}].filter(Boolean);
   return html`${pageHead("Containers", html`${isCons() ? btn("Run a container", "go", {icon: "add", data: {href: "#/containers/new"}}) : ""}${btn("Refresh", "refresh", {icon: "refresh", cls: "flat"})}`, "Containers")}
     ${note(html`Containers run on <a href="#/containers/hosts">container hosts</a>: VMs of the tenant that the service creates and fills
@@ -1829,16 +1913,17 @@ ACT["ctr-delete"] = async d => {
 
 async function containerCreate() {
   S.holdRefresh = true;
-  const [cfg, me] = await Promise.all([soft(api(`${CT}/config`)), api("/tenant/me")]);
-  const u = me.usage, qq = me.quota;
+  const [cfg, me] = await Promise.all([api(`${CT}/config`), api("/tenant/me")]);
+  const u = me.usage, qq = me.quota, catalog = cfg.catalog;
   return html`${pageHead("Run a container", "", html`<a href="#/containers">Containers</a> › run`)}
   <div class="cols"><form id="ctrform" autocomplete="off"><div class="card">
-    <div class="f"><label>Name</label><input type="text" name="name" placeholder="e.g. web">
+    <div class="f"><label for="ctr-name">Name</label><input id="ctr-name" type="text" name="name" placeholder="e.g. web" required maxlength="31" pattern="[a-z][a-z0-9\\-]{0,30}">
       <div class="hint">Lowercase letters, digits and dashes, starting with a letter, at most 31.</div></div>
-    <div class="f"><label>Image</label><input type="text" name="image" placeholder="e.g. nginx:alpine, ghcr.io/org/app:1.2">
+    ${catalog ? containerCatalogFields(catalog) : html`
+    <div class="f"><label for="ctr-image">Image</label><input id="ctr-image" type="text" name="image" placeholder="e.g. nginx:alpine, ghcr.io/org/app:1.2" required>
       <div class="hint">Pulled from its registry (Docker Hub when no registry is named) the first time a host runs it.</div></div>
     <div class="f row"><div><label class="flabel">vCPUs</label><input class="inp" type="number" name="cpus" step="0.1" min="0.1" max="8" value="0.5"></div>
-      <div><label class="flabel">Memory (MB)</label><input class="inp" type="number" name="mem_mb" min="32" max="16384" value="256"></div></div>
+      <div><label class="flabel">Memory (MB)</label><input class="inp" type="number" name="mem_mb" min="32" max="16384" value="256"></div></div>`}
     <div class="f"><label>Ports the container listens on</label><input type="text" name="ports" placeholder="e.g. 80, 53/udp"></div>
     <div class="f"><span class="flabel">Who reaches those ports</span><div class="opts">
       <label class="opt"><input type="radio" name="expose" value="internal" checked><b>My network</b><span class="small">from my VMs and containers only</span></label>
@@ -1853,13 +1938,26 @@ async function containerCreate() {
     <div style="display:flex;gap:8px;margin-top:16px"><button class="btn pri" type="submit">Run</button><a class="btn flat" href="#/containers">Cancel</a></div>
   </div></form>
   <div class="sticky"><div class="card"><h2>Where it runs</h2><p class="small">On one of your container hosts with enough free memory, or on a new one
-    (${failed(cfg) ? "a VM" : html`a <b>${cfg.host_flavor}</b> VM of image <b>${cfg.host_image}</b>`}), which is billed as a VM.
+    (a <b>${cfg.host_flavor}</b> VM of image <b>${cfg.host_image}</b>), which is billed as a VM.
+    The first host requires VM quota. Installing Docker and pulling images uses guest internet access when the files are outside the local cache.
     It restarts by itself after a crash or a host reboot, unless you stop it.</p></div>
     <div class="card"><details class="eq" open><summary>Equivalent REST request</summary><pre class="code" id="ctrrest"></pre></details></div></div></div>`;
 }
+function containerCatalogFields({images, flavors}) {
+  const categories = [...new Set(images.map(i => i.category))];
+  return html`<div class="f"><label for="ctr-image">Container image</label><select id="ctr-image" name="image">
+    ${categories.map(category => html`<optgroup label="${category}">
+      ${images.filter(i => i.category === category).map(i => html`<option value="${i.image}" data-flavor="${i.recommended_flavor}">${i.image}</option>`)}
+    </optgroup>`)}</select></div>
+    <div class="f"><label for="ctr-flavor">Container flavor</label><select id="ctr-flavor" name="flavor" aria-describedby="ctr-recommended">
+      ${flavors.map(f => html`<option value="${f.name}">${f.name} · ${num(f.cpus)} vCPU · ${mem(f.mem_mb)}</option>`)}
+    </select><div class="hint" id="ctr-recommended" aria-live="polite"></div></div>`;
+}
 function ctrBody() {
   const v = Object.fromEntries(new FormData($("#ctrform")));
-  const b = {name: (v.name || "").trim(), image: (v.image || "").trim(), cpus: +v.cpus || 0.5, mem_mb: +v.mem_mb || 256, expose: v.expose || "internal"};
+  const b = {name: v.name.trim(), image: v.image.trim(), expose: v.expose};
+  if (v.flavor) b.flavor = v.flavor;
+  else { b.cpus = Number(v.cpus); b.mem_mb = Number(v.mem_mb); }
   const ports = splitPorts(v.ports); if (ports.length) b.ports = ports;
   if ((v.command || "").trim()) b.command = v.command.trim();
   const env = {}; (v.env || "").split("\n").map(l => l.trim()).filter(Boolean).forEach(l => { const i = l.indexOf("="); if (i > 0) env[l.slice(0, i).trim()] = l.slice(i + 1); });
@@ -1867,11 +1965,23 @@ function ctrBody() {
   return b;
 }
 containerCreate.after = () => {
+  const form = $("#ctrform");
   const upd = () => { $("#ctrrest").textContent = `POST ${CT}\nContent-Type: application/json\n\n${JSON.stringify(ctrBody(), null, 2)}\n\n# → 202 {"job": "...", "status_url": "${CT}/jobs/..."}`; };
-  $("#ctrform").addEventListener("input", upd); upd();
-  $("#ctrform").onsubmit = async e => {
+  const image = form.elements.image, flavor = form.elements.flavor;
+  if (flavor) {
+    const recommend = () => {
+      flavor.value = image.selectedOptions[0].dataset.flavor;
+      $("#ctr-recommended").textContent = `Recommended for ${image.value}: ${flavor.value}.`;
+      upd();
+    };
+    image.addEventListener("change", recommend);
+    recommend();
+  }
+  form.addEventListener("input", upd); upd();
+  form.onsubmit = async e => {
     e.preventDefault();
     const b = ctrBody(), err = $("#ctrerr"), sb = $("button[type=submit]", e.target);
+    if (sb.disabled) return;
     sb.disabled = true; err.classList.add("hidden");
     try { track(await api(CT, {method: "POST", body: b}), `Run container ${b.name}`); S.holdRefresh = false; location.hash = "#/containers"; }
     catch (ex) { err.textContent = ex.message; err.classList.remove("hidden"); sb.disabled = false; }

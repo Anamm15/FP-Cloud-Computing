@@ -1,0 +1,9 @@
+[
+  {"image": "nginx:alpine", "category": "Web server", "recommended_flavor": "ctr-micro"},
+  {"image": "httpd:alpine", "category": "Web server", "recommended_flavor": "ctr-basic"},
+  {"image": "redis:7-alpine", "category": "Cache", "recommended_flavor": "ctr-basic"},
+  {"image": "postgres:16-alpine", "category": "Database", "recommended_flavor": "ctr-large"},
+  {"image": "python:3.12-alpine", "category": "Runtime", "recommended_flavor": "ctr-standard"},
+  {"image": "node:22-alpine", "category": "Runtime", "recommended_flavor": "ctr-standard"},
+  {"image": "alpine:3.22", "category": "Testing", "recommended_flavor": "ctr-micro"}
+]

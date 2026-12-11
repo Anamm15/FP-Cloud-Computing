@@ -16,6 +16,7 @@ Python 3.8+ standard library only. It must run where the tenant subnets are rout
 PC), as any user with an `ssh` client.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -50,6 +51,8 @@ class Conf:
     max_hosts = 2
     reserve_mb = 256
     host_ports = (20000, 20999)
+    catalog = None
+    cache_dir = None
     ssh = ["ssh"]
     timeout_vm = 900             # s: VM creation job
     timeout_ssh = 600            # s: until a new host answers SSH
@@ -72,7 +75,7 @@ CREATE TABLE IF NOT EXISTS hosts (name TEXT PRIMARY KEY, tenant TEXT, ip TEXT, u
     flavor TEXT, vcpus INTEGER, mem_mb INTEGER, status TEXT, error TEXT, created TEXT);
 CREATE TABLE IF NOT EXISTS containers (tenant TEXT, name TEXT, host TEXT, image TEXT, command TEXT,
     cpus REAL, mem_mb INTEGER, env TEXT, ports TEXT, expose TEXT, address TEXT, floating_ip TEXT,
-    status TEXT, error TEXT, created TEXT, PRIMARY KEY (tenant, name));
+    status TEXT, error TEXT, created TEXT, flavor TEXT, PRIMARY KEY (tenant, name));
 CREATE TABLE IF NOT EXISTS stacks (tenant TEXT, name TEXT, host TEXT, compose TEXT, mem_mb INTEGER,
     ports TEXT, expose TEXT, status TEXT, error TEXT, created TEXT, PRIMARY KEY (tenant, name));
 CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, tenant TEXT, username TEXT, kind TEXT, target TEXT,
@@ -89,6 +92,8 @@ def db():
         _db = sqlite3.connect(os.path.join(Conf.state, "containers.db"), check_same_thread=False)
         _db.row_factory = sqlite3.Row
         _db.executescript(SCHEMA)
+        if "flavor" not in {row["name"] for row in _db.execute("PRAGMA table_info(containers)")}:
+            _db.execute("ALTER TABLE containers ADD COLUMN flavor TEXT")
         # a job that was running when the service stopped will not finish
         _db.execute("UPDATE jobs SET state='failed', error='interrupted: the service stopped', ended=? "
                     "WHERE state IN ('queued','started')", (now(),))
@@ -175,7 +180,7 @@ def ensure_key():
         return f.read().strip()
 
 
-def ssh(host, args, stdin=None, timeout=300, log=None, check=True):
+def ssh(host, args, stdin=None, timeout=300, log=None, check=True, archive=None):
     """run `vdc-host ARGS` (or a raw command when args is a str) on a host, as root"""
     if isinstance(args, str):
         remote = args
@@ -190,7 +195,7 @@ def ssh(host, args, stdin=None, timeout=300, log=None, check=True):
     if log:
         log(f"{host['name']}$ {remote}")
     try:
-        p = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, input=stdin, stdin=archive, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise Fail(504, f"{host['name']}: no answer in {timeout} s")
     out = (p.stdout + p.stderr).strip()
@@ -213,6 +218,45 @@ def setup_payload():
         setup = f.read()
     return ("set -e\nmkdir -p /usr/local/bin\ncat >/usr/local/bin/vdc-host <<'VDC_HOST_EOF'\n" + helper +
             "VDC_HOST_EOF\nchmod 755 /usr/local/bin/vdc-host\n" + setup)
+
+
+def seed_alpine_packages(host, log):
+    if not Conf.cache_dir or not os.path.isdir(os.path.join(Conf.cache_dir, "apk")):
+        return
+    platform = ssh(host, "if test -r /etc/alpine-release && "
+                         "! (docker compose version >/dev/null 2>&1 && rc-service --exists docker); then "
+                         "printf '%s-%s\\n' \"$(cut -d. -f1,2 /etc/alpine-release)\" \"$(uname -m)\"; fi",
+                   timeout=30)
+    if not re.fullmatch(r"[0-9]+\.[0-9]+-[a-z0-9_]+", platform):
+        return
+    path = os.path.join(Conf.cache_dir, "apk", platform + ".tar")
+    if not os.path.isfile(path):
+        return
+    log(f"{host['name']}: installing Docker packages from the Alpine {platform} cache")
+    script = """set -e
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+tar -C "$stage" -xf -
+apk add --no-network --repositories-file /dev/null "$stage"/*.apk
+"""
+    command = (host["root"] + " sh -c " + shlex.quote(script)).strip()
+    with open(path, "rb") as archive:
+        ssh(host, command, archive=archive, timeout=900)
+
+
+def seed_container_image(host, image, log):
+    if not Conf.cache_dir:
+        return
+    digest = hashlib.sha256(image.encode()).hexdigest()
+    path = os.path.join(Conf.cache_dir, "images", digest + ".tar")
+    if not os.path.isfile(path):
+        return
+    inspect = (host["root"] + " docker image inspect " + shlex.quote(image) + " >/dev/null").strip()
+    if ssh(host, inspect, timeout=30, check=False)[0] == 0:
+        return
+    log(f"{host['name']}: loading {image} from the container image cache")
+    with open(path, "rb") as archive:
+        ssh(host, (host["root"] + " docker load").strip(), archive=archive, timeout=900)
 
 
 # ------------------------------------------------------------------------------- jobs
@@ -350,6 +394,7 @@ def setup_host(h, log):
             raise Fail(409, f"{h['name']}: {h['user']} can't become root without a password (doas or sudo)")
     h["root"] = root
     x("UPDATE hosts SET root=? WHERE name=?", (root, h["name"]))
+    seed_alpine_packages(h, log)
     log(f"{h['name']}: installing vdc-host and Docker (host-setup.sh)")
     out = ssh(h, (root + " sh -s").strip(), stdin=setup_payload(), timeout=900, log=None)
     for line in out.splitlines()[-3:]:
@@ -380,6 +425,37 @@ def host_or_new(kit, me, mem_mb, log):
 
 
 # ------------------------------------------------------------------------------- containers
+def load_catalog(directory):
+    catalog = {}
+    for key in ("flavors", "images"):
+        with open(os.path.join(directory, f"container-{key}.json"), encoding="utf-8") as f:
+            entries = json.load(f)
+        if not isinstance(entries, list) or not entries or not all(isinstance(e, dict) for e in entries):
+            raise ValueError(f"container-{key}.json must contain a non-empty list of objects")
+        catalog[key] = entries
+
+    names = set()
+    for f in catalog["flavors"]:
+        name, cpus, mem = f.get("name"), f.get("cpus"), f.get("mem_mb")
+        if not isinstance(name, str) or not NAME.fullmatch(name) or name in names:
+            raise ValueError(f"invalid or duplicate container flavor {name!r}")
+        if type(cpus) not in (int, float) or not 0.1 <= cpus <= 8 or type(mem) is not int or not 32 <= mem <= 16384:
+            raise ValueError(f"invalid CPU or memory limit for {name}")
+        names.add(name)
+
+    images = set()
+    for i in catalog["images"]:
+        image, category, recommended = i.get("image"), i.get("category"), i.get("recommended_flavor")
+        if not isinstance(image, str) or not IMAGE.fullmatch(image) or image in images:
+            raise ValueError(f"invalid or duplicate container image {image!r}")
+        if not isinstance(category, str) or not category.strip():
+            raise ValueError(f"missing category for {image}")
+        if not isinstance(recommended, str) or recommended not in names:
+            raise ValueError(f"unknown recommended flavor for {image}")
+        images.add(image)
+    return catalog
+
+
 def check_ports(ports):
     out = []
     for p in ports or []:
@@ -409,11 +485,24 @@ def check_container(b):
     if not isinstance(env, dict) or not all(ENVKEY.match(k) and isinstance(v, str) and len(v) <= 4096 and "\0" not in v
                                             for k, v in env.items()):
         raise Fail(422, "env: {\"NAME\": \"value\"}")
-    try:
-        cpus = float(b.get("cpus", 0.5))
-        mem = int(b.get("mem_mb", 256))
-    except (TypeError, ValueError):
-        raise Fail(422, "cpus: a number; mem_mb: whole MB")
+    flavor = b.get("flavor")
+    if flavor is not None:
+        if not Conf.catalog:
+            raise Fail(422, "container flavor requires a configured catalog")
+        entry = next((f for f in Conf.catalog["flavors"] if f["name"] == flavor), None)
+        if entry is None:
+            raise Fail(422, "choose a container flavor from the catalog")
+        if not any(i["image"] == b["image"] for i in Conf.catalog["images"]):
+            raise Fail(422, "choose a container image from the catalog")
+        if "cpus" in b or "mem_mb" in b:
+            raise Fail(422, "a container flavor already defines cpus and mem_mb")
+        cpus, mem = entry["cpus"], entry["mem_mb"]
+    else:
+        try:
+            cpus = float(b.get("cpus", 0.5))
+            mem = int(b.get("mem_mb", 256))
+        except (TypeError, ValueError):
+            raise Fail(422, "cpus: a number; mem_mb: whole MB")
     if not 0.1 <= cpus <= 8 or not 32 <= mem <= 16384:
         raise Fail(422, "cpus 0.1-8, mem_mb 32-16384")
     expose = b.get("expose", "internal")
@@ -422,7 +511,7 @@ def check_container(b):
     ports = check_ports(b.get("ports"))
     if expose != "internal" and not ports:
         raise Fail(422, f"expose {expose} needs ports")
-    return dict(name=name, image=b["image"], command=cmd, env=env, cpus=cpus, mem_mb=mem, expose=expose, ports=ports)
+    return dict(name=name, image=b["image"], flavor=flavor, command=cmd, env=env, cpus=cpus, mem_mb=mem, expose=expose, ports=ports)
 
 
 def free_host_ports(host, n):
@@ -454,6 +543,7 @@ def job_create_container(log, kit, me, spec):
                     p["host_port"] = hp
             x("UPDATE containers SET host=?, ports=? WHERE tenant=? AND name=?",
               (h["name"], json.dumps(ports), tenant, spec["name"]))
+        seed_container_image(h, spec["image"], log)
         run = ["run", "--name", spec["name"], "--label", "vdc.managed=1", "--label", f"vdc.tenant={tenant}",
                "--restart", "unless-stopped", "--cpus", spec["cpus"], "--memory", f"{spec['mem_mb']}m"]
         for k, v in spec["env"].items():
@@ -470,7 +560,8 @@ def job_create_container(log, kit, me, spec):
             for p in ports:
                 run += ["-p", f"{p['host_port']}:{p['port']}/{p['protocol']}"]
         run += [spec["image"], *spec["command"]]
-        ssh(h, run, timeout=900, log=log)                       # pulls the image the first time
+        log(f"{h['name']}$ /usr/local/bin/vdc-host run {spec['name']} ({spec['image']}, {spec['cpus']} vCPU, {spec['mem_mb']} MB)")
+        ssh(h, run, timeout=900)                               # pulls the image the first time
         if spec["expose"] == "ports":
             for p in ports:
                 r = kit.call("POST", "/tenant/ports", {"target": h["name"], "port": p["host_port"], "protocol": p["protocol"]})
@@ -725,7 +816,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == ["config"] and m == "GET":
             return 200, dict(host_flavor=Conf.host_flavor, host_image=Conf.host_image, max_hosts=Conf.max_hosts,
                              reserve_mb=Conf.reserve_mb, host_ports=f"{Conf.host_ports[0]}-{Conf.host_ports[1]}",
-                             expose=list(EXPOSE))
+                             expose=list(EXPOSE), catalog=Conf.catalog)
         # jobs
         if p[:1] == ["jobs"]:
             t = scope(me, query)
@@ -813,9 +904,11 @@ class Handler(BaseHTTPRequestHandler):
             spec = check_container(self.body())
             if q("SELECT 1 FROM containers WHERE tenant=? AND name=?", (me["tenant"], spec["name"])):
                 raise Fail(409, f"container {spec['name']} exists")
-            x("INSERT INTO containers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            x("INSERT INTO containers (tenant, name, host, image, command, cpus, mem_mb, env, ports, expose, "
+              "address, floating_ip, status, error, created, flavor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
               (me["tenant"], spec["name"], None, spec["image"], json.dumps(spec["command"]), spec["cpus"], spec["mem_mb"],
-               json.dumps(spec["env"]), json.dumps(spec["ports"]), spec["expose"], None, None, "creating", None, now()))
+               json.dumps(spec["env"]), json.dumps(spec["ports"]), spec["expose"], None, None, "creating", None, now(),
+               spec["flavor"]))
             jid = new_job(me, "container-create", spec["name"])
             run_job(jid, job_create_container, kit, me, spec)
             return 202, {"job": jid, "status_url": f"{PREFIX}/jobs/{jid}"}
@@ -881,27 +974,36 @@ def main(argv=None):
                     help="MB of each host never given to containers")
     ap.add_argument("--host-ports", default=env("VDC_CONTAINERS_HOST_PORTS", "20000-20999"),
                     help="ports on a host for containers' published ports")
+    ap.add_argument("--catalog-dir", default=env("VDC_CONTAINERS_CATALOG", ""),
+                    help="directory of container-flavors.json and container-images.json")
+    ap.add_argument("--cache-dir", default=env("VDC_CONTAINERS_CACHE", ""),
+                    help="optional directory of Alpine package bundles and Docker image archives")
     ap.add_argument("--check", action="store_true", help="check the API and the SSH key, then exit")
     ap.add_argument("--quiet", action="store_true", help="no request log")
     a = ap.parse_args(argv)
+    try:
+        Conf.catalog = load_catalog(a.catalog_dir) if a.catalog_dir else None
+    except (OSError, ValueError) as e:
+        ap.error(f"container catalog: {e}")
     Conf.api = a.api.rstrip("/")
     Conf.state = os.path.abspath(a.state)
+    Conf.cache_dir = os.path.abspath(a.cache_dir) if a.cache_dir else None
     Conf.host_flavor, Conf.host_image = a.host_flavor, a.host_image
     Conf.max_hosts, Conf.reserve_mb = a.max_hosts, a.reserve_mb
     lo, _, hi = a.host_ports.partition("-")
     Conf.host_ports = (int(lo), int(hi or lo))
     Conf.ssh = shlex.split(env("VDC_CONTAINERS_SSH", "ssh"))
     pub = ensure_key()
-    db()
     if a.check:
         try:
             with urllib.request.urlopen(Conf.api + "/docs", timeout=10):
                 pass
-            print(f"ok: cloud API {Conf.api} answers; SSH key {key_path()} ({pub.split()[0]}); database {Conf.state}/containers.db")
+            print(f"ok: cloud API {Conf.api} answers; SSH key {key_path()} ({pub.split()[0]}); state {Conf.state}")
             return 0
         except (urllib.error.URLError, OSError) as e:
             print(f"vdc-containers: the cloud API at {Conf.api} does not answer ({getattr(e, 'reason', e)})", file=sys.stderr)
             return 1
+    db()
     srv = ThreadingHTTPServer((a.bind, a.port), Handler)
     srv.quiet = a.quiet
     print(f"vdc-containers on http://{a.bind}:{a.port}{PREFIX}  ->  API {Conf.api}; hosts: {Conf.host_flavor} "

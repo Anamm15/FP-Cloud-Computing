@@ -21,7 +21,7 @@ ADDRS=/etc/vdc/addrs
 
 die() { echo "vdc-host: $*" >&2; exit 1; }
 nic() { ip -o -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}'; }
-need() { [ $# -ge "$1" ] || die "$2"; }
+need() { [ "$1" -ge "$2" ] || die "$3"; }
 
 case ${1:-} in
   check)
@@ -33,16 +33,16 @@ case ${1:-} in
     shift
     exec docker run -d "$@" ;;
   rm)
-    need $# 2 "rm NAME"
+    need "$#" 2 "rm NAME"
     docker rm -f "$2" >/dev/null 2>&1 || true ;;
   start|stop|restart)
-    need $# 2 "$1 NAME"
+    need "$#" 2 "$1 NAME"
     docker "$1" "$2" >/dev/null ;;
   logs)
-    need $# 2 "logs NAME [LINES]"
+    need "$#" 2 "logs NAME [LINES]"
     exec docker logs --tail "${3:-100}" --timestamps "$2" 2>&1 ;;
   exec)
-    need $# 3 "exec NAME CMD..."
+    need "$#" 3 "exec NAME CMD..."
     shift; n=$1; shift
     exec timeout 30 docker exec "$n" "$@" ;;
   ps)
@@ -50,16 +50,16 @@ case ${1:-} in
   stats)
     docker stats --no-stream --format '{{.Name}}	{{.CPUPerc}}	{{.MemUsage}}' ;;
   addr)
-    need $# 2 "addr add|del ADDR/PREFIX | addr restore"
+    need "$#" 2 "addr add|del ADDR/PREFIX | addr restore"
     mkdir -p "${ADDRS%/*}"; touch "$ADDRS"
     d=$(nic); [ -n "$d" ] || die "no default route: which network card?"
     case $2 in
       add)
-        need $# 3 "addr add ADDR/PREFIX"
+        need "$#" 3 "addr add ADDR/PREFIX"
         ip -4 addr show dev "$d" | grep -q " ${3%/*}/" || ip addr add "$3" dev "$d"
         grep -qxF "$3" "$ADDRS" || echo "$3" >>"$ADDRS" ;;
       del)
-        need $# 3 "addr del ADDR[/PREFIX]"
+        need "$#" 3 "addr del ADDR[/PREFIX]"
         a=$3
         case $a in */*) ;; *) a=$(grep "^$a/" "$ADDRS" | head -n 1); a=${a:-$3/32} ;; esac
         ip addr del "$a" dev "$d" 2>/dev/null || true
@@ -73,7 +73,7 @@ case ${1:-} in
       *) die "addr add|del|restore" ;;
     esac ;;
   stack)
-    need $# 3 "stack up|down|ps|logs NAME"
+    need "$#" 3 "stack up|down|ps|logs NAME"
     n=$3 d=$STACKS/$3
     case $2 in
       up)

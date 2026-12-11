@@ -1,0 +1,10 @@
+{
+  "host_flavor": "lab-standard",
+  "host_image": "alpine-322",
+  "max_hosts": 2,
+  "reserve_mb": 256,
+  "host_ports": "20000-20999",
+  "cache_dir": "../../vdc-containers/state/catalog-cache",
+  "bind": "127.0.0.1",
+  "port": 8091
+}

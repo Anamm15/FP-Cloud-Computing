@@ -54,6 +54,17 @@ students use, e.g. `--public-api http://<lab-pc>:36100`, so their consoles open.
 
 To keep it running, start it from a systemd unit, `tmux`, or `nohup python3 portal.py ... &`.
 
+## Service catalog
+
+When the portal runs from this repository, it reads `../services/catalog/{quotas,flavors,images}.json`.
+Tenant onboarding defaults to the Student quota plan. Providers can select a different plan
+or apply one to an existing tenant from its Quota dialog. The API stores the resulting limits.
+
+The instance form offers catalog machine types and images that are registered in the Cloud API.
+It uses live specifications and prices, checks remaining tenant quota, and pairs images with
+machine types that meet their RAM and disk requirements. Use the catalog's `apply.sh` to
+register missing entries. A standalone portal without the catalog uses the API's full inventory.
+
 ## Pages
 
 | Role | Pages |

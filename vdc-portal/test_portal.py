@@ -1,6 +1,7 @@
 # python3 test_portal.py   - portal.py against a stand-in API (standard library only)
 import json, socket, subprocess, sys, threading, time, unittest, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 
 class FakeApi(BaseHTTPRequestHandler):
@@ -50,6 +51,21 @@ class PortalTest(unittest.TestCase):
         self.assertEqual(code, 200); self.assertIn(b"vdc-cluster console", body)
         self.assertEqual(json.loads(self.call("/config.json")[1]), {"api": "http://lab-pc:36100"})
         self.assertEqual(self.call("/nothing")[0], 404)
+
+    def test_catalog_is_served_from_source(self):
+        source = Path(__file__).resolve().parent.parent / "services" / "catalog"
+        code, body, _ = self.call("/catalog.json")
+        if not source.is_dir():
+            self.assertEqual(code, 404)
+            return
+        self.assertEqual(code, 200)
+        names = ["quotas", "flavors", "images"]
+        extra = ("container-flavors", "container-images")
+        if all((source / (name + ".json")).is_file() for name in extra):
+            names.extend(extra)
+        expected = {name.replace("-", "_"): json.loads((source / (name + ".json")).read_text(encoding="utf-8"))
+                    for name in names}
+        self.assertEqual(json.loads(body), expected)
 
     def test_api_calls_pass_through(self):
         code, body, _ = self.call("/tenant/vms?state=true", headers={"Authorization": "Bearer t0k"})

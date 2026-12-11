@@ -1,0 +1,23 @@
+[
+  {
+    "name": "lab-micro",
+    "vcpus": 1,
+    "mem_mb": 512,
+    "disk_gb": 5,
+    "price_per_hour": 50
+  },
+  {
+    "name": "lab-basic",
+    "vcpus": 1,
+    "mem_mb": 1024,
+    "disk_gb": 10,
+    "price_per_hour": 75
+  },
+  {
+    "name": "lab-standard",
+    "vcpus": 2,
+    "mem_mb": 2048,
+    "disk_gb": 20,
+    "price_per_hour": 150
+  }
+]

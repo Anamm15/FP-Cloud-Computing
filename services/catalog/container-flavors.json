@@ -1,0 +1,6 @@
+[
+  {"name": "ctr-micro", "cpus": 0.25, "mem_mb": 128},
+  {"name": "ctr-basic", "cpus": 0.5, "mem_mb": 256},
+  {"name": "ctr-standard", "cpus": 1, "mem_mb": 512},
+  {"name": "ctr-large", "cpus": 1, "mem_mb": 1024}
+]

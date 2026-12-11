@@ -25,6 +25,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vdc_meter  # noqa: E402  (the add-on meter's report, for /addon/usage)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+CATALOG_DIR = os.path.join(HERE, "..", "services", "catalog")
+CATALOG_FILES = ("quotas", "flavors", "images")
+CONTAINER_CATALOG_FILES = ("container-flavors", "container-images")
 API_PREFIXES = ("/auth/", "/tenant/", "/provider/", "/audit/", "/carrier/")
 PASS_HEADERS = ("authorization", "content-type", "accept")           # browser -> API
 BACK_HEADERS = ("content-type", "www-authenticate", "location")      # API -> browser
@@ -69,6 +72,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, f.read(), "text/html; charset=utf-8")
         if path == "/config.json":
             return self.send(200, json.dumps({"api": self.public}).encode(), "application/json")
+        if path == "/catalog.json":
+            if not os.path.isdir(CATALOG_DIR):
+                return self.send(404, b'{"detail":"no service catalog"}', "application/json")
+            catalog = {}
+            try:
+                container_catalog = all(os.path.isfile(os.path.join(CATALOG_DIR, name + ".json"))
+                                        for name in CONTAINER_CATALOG_FILES)
+                files = CATALOG_FILES + (CONTAINER_CATALOG_FILES if container_catalog else ())
+                for name in files:
+                    with open(os.path.join(CATALOG_DIR, name + ".json"), encoding="utf-8") as f:
+                        catalog[name.replace("-", "_")] = json.load(f)
+            except (OSError, ValueError):
+                return self.send(500, b'{"detail":"could not read the service catalog"}', "application/json")
+            return self.send(200, json.dumps(catalog).encode(), "application/json")
         return self.send(404, b'{"detail":"not found"}', "application/json")
 
     def proxy(self, base=None, what="the cloud API"):
