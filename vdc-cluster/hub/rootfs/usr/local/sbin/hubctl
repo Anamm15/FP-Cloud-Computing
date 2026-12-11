@@ -1,0 +1,1656 @@
+#!/bin/sh
+# hubctl - control plane of the vdc cluster (runs on the hub VM)
+#
+#   hubctl nodes                         members: IP, MAC, Ready/NotReady, guests, free/total RAM
+#   hubctl node del NAME                 evict a spoke (its tunnels, DNS entry, SSH trust)
+#   hubctl node ip NAME
+#   hubctl token [rotate]                join token for new spokes
+#
+#   hubctl tenant add NAME VNI [SUBNET]  bridge br-t<VNI> here + g<VNI>-<node> per spoke;
+#                                        SUBNET for the IPAM (VNI 1-254: default 192.168.<VNI>.0/24);
+#                                        .1 of it becomes the tenant's gateway on this hub
+#   hubctl tenant set NAME internet on|off   guests reach the internet (NAT) or not
+#   hubctl tenant del NAME
+#   hubctl tenants
+#   hubctl ips [TENANT]                  address allocations (guests and extra addresses)
+#
+#   hubctl ip add TENANT [ADDR] [--note WORD]   extra address of the tenant subnet, given to no guest:
+#                                        a service address (MetalLB, keepalived) or a guest's second one
+#   hubctl ip del ADDR                   (its ports and floating IP go with it)
+#
+#   hubctl port add TENANT TARGET PORT [--proto tcp|udp] [--at CAMPUS_PORT]
+#                                        TARGET (guest or address of the tenant) :PORT on a campus port
+#                                        of the main PC, from TENANT_PORTS -> prints that port
+#   hubctl port del CAMPUS_PORT
+#   hubctl port list [TENANT]
+#
+#   hubctl fip alloc TENANT [ADDR]       book a floating IP (FLOATING_POOL) for the tenant -> prints it
+#   hubctl fip assoc FIP TARGET          attach it to a guest or address of the tenant: every port, and
+#                                        the target's own traffic leaves from it (1:1 NAT on the main PC)
+#   hubctl fip dissoc FIP                detach it (stays booked for the tenant)
+#   hubctl fip release FIP               give it back to the pool
+#   hubctl fips [TENANT]                 the pool: booked, attached, free
+#
+#   hubctl key add TENANT 'ssh-ed25519 AAAA... comment'   tenant SSH key: jump host + new guests
+#   hubctl key del TENANT FINGERPRINT
+#   hubctl keys TENANT
+#
+#   hubctl console start GUEST SID CRED  web console (ttyd) of a guest -> prints its port
+#   hubctl console stop SID
+#   hubctl consoles
+#
+#   hubctl image add NAME URL|--file PATH [--type cloud-init|cirros|none] [--mem MB]
+#                    [--disk SIZE] [--user LOGIN]       register a tenant base image
+#   hubctl image del NAME
+#   hubctl images
+#
+#   hubctl vm add TENANT NAME [NODE] [--image I] [--node N] [--ip A] [--mem MB] [--disk SIZE] [--cpus N]
+#                [--policy P] [--group G] [--hint KEY=VALUE]...
+#                                        address = next free one of the tenant subnet (or --ip);
+#                                        node = the placement policy's choice (SCHED_MODE active), else
+#                                        the Ready node with most free RAM; NODE / --node forces one;
+#                                        --group G: guests of one group are kept apart by the policy
+#   hubctl vm del NAME
+#   hubctl vm info NAME                  image, address, MAC, node, login, SSH port
+#   hubctl vm placement NAME             how the guest's node was chosen (policy, ranking, reasons)
+#   hubctl vm console NAME               (Ctrl-] to leave)
+#   hubctl vm start|stop|reboot NAME     power; a guest stopped here stays off after its node
+#                                        restarts, every other guest is started again (autostart)
+#   hubctl vms
+#   hubctl ports                         campus SSH port of every guest (VM_SSH_PORTS), forwarded
+#                                        by the main PC: ssh -p PORT user@<lab PC>
+#
+#   hubctl place --mem MB [--cpus N] [--disk SIZE] [--tenant T] [--image I] [--policy P] [--group G]
+#                [--hint KEY=VALUE]... [--explain]   where a guest would go now (books nothing)
+#   hubctl sched list                    mode, default policy, plug-ins, tenant policies
+#   hubctl sched input [place options]   the plug-in input for such a request (vdc-sched format)
+#   hubctl sched check POLICY            run a plug-in on the live state and check its answer
+#   hubctl sched log [-n N]              the last placement decisions
+#   hubctl tenant set NAME policy P|default   placement policy for the tenant's guests
+#
+#   hubctl exec NODE CMD...              run a command on a node (hub or spoke)
+#   hubctl apply                         rebuild the hub side of the overlay
+#
+# Internal: init (boot), libvirt-sync, autostart (boot), _api join|state|leave REMOTE_IP (CGI, via doas)
+set -eu
+umask 077
+. /usr/local/lib/lab/lib.sh
+S=$LAB_STATE
+NODES=$S/nodes            # NAME IP MAC SECRET
+TENANTS=$S/tenants        # NAME VNI SUBNET INTERNET(on|off)
+KEYDIR=$S/keys            # t-<tenant>: the tenant's SSH keys (jump host + new guests)
+CONSOLES=/run/lab/console # SID: "PORT PID GUEST" of a running web console
+FIREWALL=/etc/nftables.nft
+VMS=$S/vms                # GUEST TENANT NODE IMAGE IP MEM MAC CPUS
+PORTS=$S/ports            # GUEST PORT: the guest's SSH on the main PC's campus address
+POWER=$S/power            # GUEST off: stopped on purpose (hubctl vm stop); every other guest should run
+VM_SSH_PORTS=${VM_SSH_PORTS-46000-46999}   # empty = no per-guest SSH ports
+EXTIPS=$S/extips          # ADDR TENANT NOTE: extra addresses of a tenant subnet (no guest, no DHCP)
+TPORTS=$S/tports          # PORT PROTO TENANT TARGET TO: campus PORT of the main PC -> TARGET:TO
+FIPS=$S/fips              # FIP TENANT TARGET: booked floating IPs (TARGET - = not attached)
+TENANT_PORTS=${TENANT_PORTS-47000-47999}   # empty = no tenant ports
+FIP_TABLE=222             # routing table: attached targets leave through the main PC
+IMAGES=$S/images          # NAME TYPE MEM DISK USER SHA256 SIZE_MB
+IMGDIR=$S/www/images      # served to the nodes as http://hub:API_PORT/images/NAME.qcow2
+CAPS=$S/caps              # <node>: "MEM_MB CPUS" reported by the agent
+# placement plug-ins (README-scheduler.md): SCHED_MODE off | shadow (decide + log, place by the
+# built-in rule) | active (the plug-in places); policy = plug-in /etc/lab/scheduler.d/<policy>[.*]
+SCHED_DIR=/etc/lab/scheduler.d
+SCHED_MODE=${SCHED_MODE:-off}
+SCHED_DEFAULT=${SCHED_DEFAULT:-spread}
+SCHED_TIMEOUT=${SCHED_TIMEOUT:-5}
+POLICIES=$S/policies      # TENANT POLICY: placement policy per tenant (hubctl tenant set T policy P)
+GROUPS_F=$S/groups        # GUEST GROUP: placement group (vm add --group)
+PLACEMENT=$S/placement    # <guest>: how its node was chosen
+SCHED_LOG=$LAB_LOG/scheduler.log
+KNOWN=$S/known_hosts
+TOKEN_F=$S/token
+LOGF=$LAB_LOG/hub.log
+SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN"
+
+usage() { sed -n '2,/^# Internal/s/^# \{0,1\}//p' "$0"; }
+logf() { log "$*" >>"$LOGF" 2>/dev/null || true; }
+lock() { exec 9>/run/lab-hub.lock; flock -w 30 9 || die "another hubctl is running"; }
+has() { awk -v k="$2" '$1==k {f=1} END {exit !f}' "$1"; }
+field() { awk -v k="$2" -v c="$3" '$1==k {print $c; exit}' "$1"; }
+del_line() { awk -v k="$2" '$1!=k' "$1" >"$1.tmp"; mv "$1.tmp" "$1"; }
+guests_on() { awk -v n="$1" '$3==n' "$VMS" | wc -l | tr -d ' '; }
+
+node_ip() { if [ "$1" = hub ]; then echo "$HUB_IP"; else field "$NODES" "$1" 2; fi; }
+
+run_on() {   # NODE CMD   (CMD built from validated values only)
+  n=$1; shift
+  if [ "$n" = hub ]; then sh -c "$*"; return; fi
+  ip=$(node_ip "$n")
+  [ -n "$ip" ] || die "unknown node $n"
+  # shellcheck disable=SC2086
+  ssh -n $SSH_OPTS "root@$ip" "$*"
+}
+
+is_ready() {   # NODE
+  [ "$1" = hub ] && return 0
+  [ -e "$S/seen/$1" ] || return 1
+  age=$(( $(date +%s) - $(stat -c %Y "$S/seen/$1") ))
+  [ "$age" -le $((POLL * 3)) ]
+}
+
+# ---------------------------------------------------------------- state / boot
+cmd_init() {
+  [ ! -x "$LAB_TRACE" ] || "$LAB_TRACE" --install "$TRACE_BIN" >/dev/null 2>&1 || true
+  install -d -m 755 "$S" "$S/www" "$IMGDIR" "$S/www/cgi-bin"
+  install -d -m 700 "$S/seen" "$CAPS"
+  for f in nodes tenants vms images known_hosts extips tports fips; do [ -e "$S/$f" ] || : >"$S/$f"; done
+  t=$(smbios_get lab.token)            # lab PC may impose the token
+  if [ -n "$t" ]; then
+    printf '%s\n' "$t" >"$TOKEN_F"
+  elif [ ! -s "$TOKEN_F" ]; then
+    randhex 16 >"$TOKEN_F"; echo >>"$TOKEN_F"
+  fi
+  chmod 600 "$TOKEN_F"
+  if [ ! -f /root/.ssh/id_ed25519 ]; then
+    mkdir -p /root/.ssh
+    step "hub SSH key (handed to every spoke at join)"
+    ssh-keygen -q -t ed25519 -N '' -C lab-hub -f /root/.ssh/id_ed25519
+  fi
+  # the CirrOS image baked into the hub is always in the catalog
+  if [ -s "$IMGDIR/cirros.qcow2" ] && ! has "$IMAGES" cirros; then
+    register_image cirros cirros 192 1G cirros "$IMGDIR/cirros.qcow2"
+  fi
+  regen_dns
+  con "hub state ready: $(wc -l <"$NODES" | tr -d ' ') member(s), $(wc -l <"$TENANTS" | tr -d ' ') tenant(s), $(wc -l <"$IMAGES" | tr -d ' ') image(s)"
+}
+
+regen_dns() {   # dnsmasq resolves NAME.lab (and pins leases in dhcp mode)
+  awk 'NF>=3 {print $3 "," $2 "," $1}' "$NODES" >"$S/dhcp-hosts"
+  { echo "$HUB_IP hub"; awk 'NF>=2 {print $2, $1}' "$NODES"; } >"$S/hosts"
+  chmod 644 "$S/dhcp-hosts" "$S/hosts"
+  killall -HUP dnsmasq 2>/dev/null || true
+}
+
+# hub side of the overlay: br-t<VNI> per tenant, g<VNI>-<node> per (tenant, spoke)
+cmd_apply() {
+  # (POSIX sh has no locals: _-prefixed names so callers' variables survive)
+  _want=" "
+  while read -r _t _v _s _; do
+    [ -n "$_t" ] || continue
+    ensure_bridge "br-t$_v"
+    _s=${_s:-192.168.$_v.0/24}
+    _gw=$(gw_of "$_s")
+    if ! ip -4 addr show dev "br-t$_v" | grep -q " $_gw/"; then
+      step "gateway $_gw of tenant $_t on br-t$_v"
+      ip addr replace "$_gw/${_s#*/}" dev "br-t$_v"
+    fi
+    _want="$_want br-t$_v "
+    while read -r _n _ip _; do
+      [ -n "$_n" ] || continue
+      ensure_geneve "g$_v-$_n" "$_v" "$_ip" "br-t$_v"
+      _want="$_want g$_v-$_n "
+    done <"$NODES"
+  done <"$TENANTS"
+  for _d in /sys/class/net/*; do
+    _dev=${_d##*/}
+    case $_dev in
+      g[0-9]*-*|br-t[0-9]*)
+        case $_want in *" $_dev "*) ;; *) step "$_dev is no longer wanted"; ip link del "$_dev" 2>/dev/null || true ;; esac ;;
+    esac
+  done
+  jump_sync
+  ports_sync
+  net_prune
+  guest_dhcp
+  fip_route
+  fw_apply
+}
+
+# DHCP for the guests, from the IPAM: each guest's MAC gets the address it was given, with the
+# tenant's gateway and DNS - so an image that forgets its seed address on reboot (CirrOS), or
+# one with no seed at all, still comes up right. Unknown MACs get nothing ('static' ranges).
+DHCP_CONF=/etc/dnsmasq.d/lab-tenants.conf
+DHCP_GUESTS=$S/guest-dhcp
+mask_of() {   # 24 -> 255.255.255.0
+  _m=$(( (0xffffffff << (32 - $1)) & 0xffffffff ))
+  echo "$((_m >> 24 & 255)).$((_m >> 16 & 255)).$((_m >> 8 & 255)).$((_m & 255))"
+}
+# dnsmasq keeps a lease for 12 h and won't give that address to anyone else meanwhile - so a
+# guest recreated with the same address (and a new MAC) would get nothing. Drop every guest lease
+# (MAC 52:54:01:...) that isn't the reservation of an existing guest.
+lease_files() {
+  ps -o args 2>/dev/null | sed -n 's/.*--dhcp-leasefile=\([^ ]*\).*/\1/p'
+  sed -n 's/^dhcp-leasefile=//p' /etc/dnsmasq.conf 2>/dev/null
+  ls /var/lib/misc/*.leases /var/lib/dnsmasq/*.leases 2>/dev/null
+}
+guest_leases_prune() {
+  _stale=""
+  for _lf in $(lease_files | sort -u); do
+    [ -s "$_lf" ] || continue
+    awk 'NR == FNR {split($0, a, ","); ok[a[1] " " a[2]] = 1; next}
+         $2 ~ /^52:54:01:/ && !(($2 " " $3) in ok) {f = 1} END {exit !f}' "$DHCP_GUESTS" "$_lf" &&
+      _stale="$_stale $_lf"
+  done
+  [ -n "$_stale" ] || return 0
+  # dnsmasq rewrites the file from memory: stop it, edit, start
+  rc-service dnsmasq stop >/dev/null 2>&1 || true
+  for _lf in $_stale; do
+    awk 'NR == FNR {split($0, a, ","); ok[a[1] " " a[2]] = 1; next}
+         !($2 ~ /^52:54:01:/ && !(($2 " " $3) in ok))' "$DHCP_GUESTS" "$_lf" >"$_lf.tmp" && mv "$_lf.tmp" "$_lf"
+  done
+  rc-service dnsmasq start >/dev/null 2>&1 || true
+  step "stale guest DHCP leases released"
+}
+
+guest_dhcp() {
+  awk '$7 ~ /:/ && $5 ~ /^[0-9.]+$/ {print $7 "," $5 "," $1}' "$VMS" >"$DHCP_GUESTS.tmp"
+  mv "$DHCP_GUESTS.tmp" "$DHCP_GUESTS"; chmod 644 "$DHCP_GUESTS"
+  install -d /etc/dnsmasq.d
+  {
+    echo "# vdc-cluster: DHCP for the tenants' guests - written by hubctl (do not edit)"
+    echo "dhcp-hostsfile=$DHCP_GUESTS"
+    while read -r _t _v _s _; do
+      [ -n "$_t" ] || continue
+      _s=${_s:-192.168.$_v.0/24}; _gw=$(gw_of "$_s")
+      echo "dhcp-range=set:t$_v,${_s%/*},static,$(mask_of "${_s#*/}"),12h"
+      echo "dhcp-option=tag:t$_v,option:router,$_gw"
+      echo "dhcp-option=tag:t$_v,option:dns-server,$_gw"
+      echo "dhcp-option=tag:t$_v,option:domain-search,lab"
+    done <"$TENANTS"
+  } >"$DHCP_CONF.tmp"
+  guest_leases_prune
+  if cmp -s "$DHCP_CONF.tmp" "$DHCP_CONF"; then
+    rm -f "$DHCP_CONF.tmp"
+    killall -HUP dnsmasq 2>/dev/null || true       # rereads the guests' leases
+  else
+    mv "$DHCP_CONF.tmp" "$DHCP_CONF"
+    step "DHCP for the guests of $(awk 'NF >= 2' "$TENANTS" | wc -l | tr -d ' ') tenant(s)"
+    rc-service dnsmasq restart >/dev/null 2>&1 || killall -HUP dnsmasq 2>/dev/null || true
+  fi
+}
+
+# one campus SSH port per guest, from VM_SSH_PORTS; cluster.sh edge on the main PC forwards
+# <campus address>:PORT to the guest's port 22. Kept while the guest exists. (under the lock)
+port_alloc() {
+  _lo=${VM_SSH_PORTS%-*} _hi=${VM_SSH_PORTS#*-} _p=${VM_SSH_PORTS%-*}
+  while [ "$_p" -le "$_hi" ]; do
+    awk -v p="$_p" '$2==p {f=1} END {exit !f}' "$PORTS" || { echo "$_p"; return 0; }
+    _p=$((_p + 1))
+  done
+  return 1
+}
+ports_sync() {
+  [ -e "$PORTS" ] || : >"$PORTS"
+  # no port without a guest; none at all when switched off
+  if [ -n "$VM_SSH_PORTS" ]; then
+    awk 'NR == FNR {g[$1] = 1; next} ($1 in g)' "$VMS" "$PORTS" >"$PORTS.tmp"
+  else
+    : >"$PORTS.tmp"
+  fi
+  mv "$PORTS.tmp" "$PORTS"
+  [ -n "$VM_SSH_PORTS" ] || return 0
+  while read -r _g _; do
+    [ -n "$_g" ] || continue
+    has "$PORTS" "$_g" && continue
+    _p=$(port_alloc) || { echo "warning: no free SSH port in $VM_SSH_PORTS for $_g" >&2; continue; }
+    step "campus SSH port $_p for guest $_g"
+    echo "$_g $_p" >>"$PORTS"
+  done <"$VMS"
+  chmod 644 "$PORTS"
+}
+guest_port() { [ -e "$PORTS" ] && field "$PORTS" "$1" 2; }
+
+tenant_internet() { awk -v t="$1" '$1==t {print ($4 != "" ? $4 : "on"); exit}' "$TENANTS"; }
+
+# one jump account per tenant: t-<tenant>, group lab-tenants, no shell, no password,
+# keys in $KEYDIR/t-<tenant>; sshd.jump lets it forward connections, the firewall
+# (fw_apply) limits those to the tenant's own subnet
+jump_sync() {
+  grep -q '^lab-tenants:' /etc/group || addgroup -S lab-tenants
+  install -d -m 755 "$KEYDIR"
+  while read -r _t _; do
+    [ -n "$_t" ] || continue
+    _u=t-$_t
+    if ! id "$_u" >/dev/null 2>&1; then
+      step "jump account $_u of tenant $_t"
+      adduser -S -D -H -h /var/empty -s /sbin/nologin -G lab-tenants "$_u"
+      echo "$_u:*" | chpasswd -e          # unlocked, no password: keys only
+    fi
+    [ -e "$KEYDIR/$_u" ] || : >"$KEYDIR/$_u"
+    chmod 644 "$KEYDIR/$_u"
+  done <"$TENANTS"
+  for _u in $(awk -F: '$1 ~ /^t-/ {print $1}' /etc/passwd); do
+    if ! has "$TENANTS" "${_u#t-}"; then
+      step "jump account $_u: tenant is gone"
+      deluser "$_u" 2>/dev/null || true
+      rm -f "$KEYDIR/$_u"
+    fi
+  done
+}
+
+# the hub firewall, written from the registries: tenant router (NAT out, tenants apart,
+# tenants away from the underlay and the hub's services), jump host, web console ports
+fw_rules() {
+  _nets="" _out="" _fin="" _fout=""
+  while read -r _t _v _s _i; do
+    [ -n "$_t" ] || continue
+    _s=${_s:-192.168.$_v.0/24}
+    _nets="$_nets${_nets:+, }$_s"
+    [ "${_i:-on}" = off ] || _out="$_out${_out:+, }$_s"
+  done <"$TENANTS"
+  # targets of attached floating IPs: reachable from campus; with internet on, they leave from it
+  _fl=$(fip_targets)
+  while read -r _ft _fa; do
+    [ -n "$_fa" ] || continue
+    _fin="$_fin${_fin:+, }$_fa"
+    [ "$(tenant_internet "$_ft")" = off ] || _fout="$_fout${_fout:+, }$_fa"
+  done <<EOF_FIP
+$_fl
+EOF_FIP
+  _under=$UNDERLAY_NET/$UNDERLAY_PREFIX _uif=${HUB_UNDERLAY_IF:-eth1}
+  cat <<NFT
+#!/usr/sbin/nft -f
+# vdc-cluster hub firewall - written by hubctl from $TENANTS (do not edit: hubctl apply)
+table ip lab_nat {}
+delete table ip lab_nat
+table ip lab_nat {
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr $UNDERLAY_NET/$UNDERLAY_PREFIX oifname "$HUB_UPLINK_IF" masquerade
+${_out:+    ip saddr { $_out \} oifname \"$HUB_UPLINK_IF\" masquerade}
+  }
+}
+table inet lab_fw {}
+delete table inet lab_fw
+table inet lab_fw {
+  set tenants { type ipv4_addr; flags interval;${_nets:+ elements = { $_nets \};} }
+  set internet { type ipv4_addr; flags interval;${_out:+ elements = { $_out \};} }
+  set fip_in { type ipv4_addr;${_fin:+ elements = { $_fin \};} }
+  set fip_out { type ipv4_addr;${_fout:+ elements = { $_fout \};} }
+
+  chain input {
+    type filter hook input priority filter; policy accept;
+    iifname "br-t*" ct state established,related accept
+    iifname "br-t*" icmp type echo-request accept
+    iifname "br-t*" meta l4proto { tcp, udp } th dport 53 accept
+    iifname "br-t*" udp dport 67 accept
+    iifname "br-t*" drop
+    tcp dport ${WEBCONSOLE_PORTS:-45300-45399} ip saddr != $LABPC_IP drop
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+    ct state established,related accept
+    ip saddr @tenants ip daddr @tenants drop
+    ip saddr @internet oifname "$HUB_UPLINK_IF" accept
+    ip saddr @fip_out oifname "$_uif" ip daddr != $_under accept
+    ip saddr @tenants drop
+    ip daddr @tenants ip saddr $LABPC_IP accept
+    ip daddr @fip_in iifname "$_uif" ip saddr != $_under accept
+    ip daddr @tenants drop
+  }
+
+  chain output {
+    type filter hook output priority filter; policy accept;
+NFT
+  while read -r _t _v _s _; do
+    [ -n "$_t" ] || continue
+    _uid=$(id -u "t-$_t" 2>/dev/null) || continue
+    echo "    meta skuid $_uid ct state new ip daddr ${_s:-192.168.$_v.0/24} accept"
+    echo "    meta skuid $_uid ct state new meta l4proto { tcp, udp } th dport 53 accept"
+    echo "    meta skuid $_uid ct state new reject"
+  done <"$TENANTS"
+  echo "  }"
+  echo "}"
+}
+
+fw_apply() {
+  _new=$(mktemp)
+  fw_rules >"$_new"
+  if cmp -s "$_new" "$FIREWALL" && nft list table inet lab_fw >/dev/null 2>&1; then rm -f "$_new"; return 0; fi
+  step "hub firewall: $(wc -l <"$TENANTS" | tr -d ' ') tenant(s)"
+  if nft -f "$_new"; then
+    mv "$_new" "$FIREWALL"; chmod 644 "$FIREWALL"
+    trace_file "$FIREWALL" "hub firewall (tenant router, jump host, web consoles)"
+  else
+    echo "warning: firewall rules rejected by nft, kept the old ones ($_new)" >&2
+  fi
+}
+
+poke() {   # ask every spoke to sync now (async, best effort; the poll catches up anyway)
+  while read -r _n _ip _; do
+    [ -n "$_n" ] || continue
+    # shellcheck disable=SC2086
+    ( exec 9>&-; ssh -n $SSH_OPTS "root@$_ip" lab-agent sync >/dev/null 2>&1 ) &
+  done <"$NODES"
+}
+
+# ---------------------------------------------------------------- API (CGI)
+api() {   # ACTION REMOTE_IP   (request body on stdin)
+  action=${1:-} rip=${2:-}
+  rip=${rip#::ffff:}
+  is_ip4 "$rip" || { echo "ERROR bad-remote"; return 0; }
+  body=$(head -c 4096)
+  case $action in
+    join) api_join ;;
+    state) api_state ;;
+    leave) api_leave ;;
+    *) echo "ERROR bad-action" ;;
+  esac
+}
+
+body_kv() { printf '%s\n' "$body" | kv "$1"; }
+
+next_name() { i=1; while has "$NODES" "hv$i"; do i=$((i + 1)); done; echo "hv$i"; }
+
+api_join() {
+  tok=$(body_kv token)
+  if [ -z "$tok" ] || [ "$tok" != "$(head -n 1 "$TOKEN_F")" ]; then
+    logf "join refused from $rip: bad token"; echo "ERROR bad-token"; return 0
+  fi
+  mac=$(body_kv mac | tr 'A-F' 'a-f')
+  req=$(body_kv name)
+  hk=$(body_kv hostkey | awk '{print $1, $2}')
+  is_mac "$mac" || { echo "ERROR bad-mac"; return 0; }
+  case $hk in "ssh-ed25519 "?*) ;; *) echo "ERROR bad-hostkey"; return 0 ;; esac
+
+  lock
+  # static addressing: an address belongs to one machine; with DHCP a reused lease
+  # means the old member is gone (it is evicted below)
+  other=$(awk -v i="$rip" -v m="$mac" '$2==i && $3!=m {print $1; exit}' "$NODES")
+  if [ -n "$other" ] && [ "${IP_MODE:-static}" != dhcp ]; then
+    logf "join refused from $rip ($mac): address in use by $other"
+    echo "ERROR ip-in-use by $other (hubctl node del $other, if it is gone)"; return 0
+  fi
+  name=$(awk -v m="$mac" '$3==m {print $1; exit}' "$NODES")
+  if [ -n "$name" ]; then                       # known machine re-joining
+    secret=$(field "$NODES" "$name" 4)
+  else                                          # new member
+    if is_name "$req" && [ "$req" != hub ] && ! has "$NODES" "$req"; then name=$req; else name=$(next_name); fi
+    secret=$(randhex 16)
+  fi
+  # one line per member; a lease reused by a new MAC evicts the stale member
+  awk -v n="$name" -v i="$rip" '$1!=n && $2!=i' "$NODES" >"$NODES.tmp"
+  echo "$name $rip $mac $secret" >>"$NODES.tmp"
+  mv "$NODES.tmp" "$NODES"
+  awk -v i="$rip" -v n="$name" '{k=1; c=split($1, a, ","); for (j=1; j<=c; j++) if (a[j]==i || a[j]==n) k=0} k' \
+    "$KNOWN" >"$KNOWN.tmp"
+  echo "$rip,$name $hk" >>"$KNOWN.tmp"
+  mv "$KNOWN.tmp" "$KNOWN"
+  regen_dns
+  touch "$S/seen/$name"
+  cmd_apply
+  logf "join: $name $rip $mac"
+  con "hub: $name joined from $rip"
+  echo OK
+  echo "NODE_NAME=$name"
+  echo "NODE_IP=$rip"
+  echo "NODE_SECRET=$secret"
+  echo "HUB_PUBKEY=$(cat /root/.ssh/id_ed25519.pub)"
+}
+
+auth_node() {   # sets n; member must present its secret from its own IP
+  n=$(body_kv name)
+  sec=$(body_kv secret)
+  is_name "$n" && has "$NODES" "$n" &&
+    [ "$(field "$NODES" "$n" 4)" = "$sec" ] && [ "$(field "$NODES" "$n" 2)" = "$rip" ]
+}
+
+api_state() {
+  auth_node || { echo "ERROR unknown-node"; return 0; }
+  touch "$S/seen/$n"
+  mem=$(body_kv mem) cpus=$(body_kv cpus)
+  if is_num "$mem" && is_num "$cpus"; then echo "$mem $cpus" >"$CAPS/$n"; fi
+  echo OK
+  awk 'NF>=2 {print "TENANT", $1, $2}' "$TENANTS"
+  # the node's guests and whether each should run: its agent starts them after a reboot
+  [ -e "$POWER" ] || : >"$POWER"
+  awk -v n="$n" 'NR == FNR {off[$1] = 1; next} $3 == n {print "GUEST", $1, ($1 in off ? "off" : "on")}' "$POWER" "$VMS"
+}
+
+api_leave() {
+  auth_node || { echo "ERROR unknown-node"; return 0; }
+  if [ "$(guests_on "$n")" -gt 0 ]; then echo "ERROR node-has-guests"; return 0; fi
+  lock
+  remove_node "$n"
+  logf "leave: $n"
+  con "hub: $n left"
+  echo OK
+}
+
+remove_node() {
+  ip=$(node_ip "$1")
+  del_line "$NODES" "$1"
+  awk -v i="$ip" -v n="$1" '{k=1; c=split($1, a, ","); for (j=1; j<=c; j++) if (a[j]==i || a[j]==n) k=0} k' \
+    "$KNOWN" >"$KNOWN.tmp"
+  mv "$KNOWN.tmp" "$KNOWN"
+  rm -f "$S/seen/$1" "$CAPS/$1"
+  regen_dns
+  cmd_apply
+}
+
+# ---------------------------------------------------------------- capacity
+mem_total() {   # NODE -> MB (hub: own RAM; spoke: reported by its agent; unknown: 2048)
+  if [ "$1" = hub ]; then awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo
+  elif [ -s "$CAPS/$1" ]; then cut -d' ' -f1 "$CAPS/$1"
+  else echo 2048; fi
+}
+mem_used() { awk -v n="$1" '$3==n {s += ($6 ? $6 : 192)} END {print s + 0}' "$VMS"; }
+mem_free() { echo $(( $(mem_total "$1") - ${GUEST_HOST_RESERVE:-512} - $(mem_used "$1") )); }
+
+# ---------------------------------------------------------------- nodes
+cmd_nodes() {
+  printf '%-8s %-14s %-17s %-9s %-6s %s\n' NAME IP MAC STATUS GUESTS "RAM FREE/TOTAL"
+  printf '%-8s %-14s %-17s %-9s %-6s %s\n' hub "$HUB_IP" \
+    "$(cat "/sys/class/net/${HUB_UNDERLAY_IF:-eth1}/address" 2>/dev/null)" "Ready" "$(guests_on hub)" \
+    "$(mem_free hub)/$(mem_total hub) MB"
+  while read -r n ip mac _; do
+    [ -n "$n" ] || continue
+    if is_ready "$n"; then st=Ready; else st=NotReady; fi
+    printf '%-8s %-14s %-17s %-9s %-6s %s\n' "$n" "$ip" "$mac" "$st" "$(guests_on "$n")" \
+      "$(mem_free "$n")/$(mem_total "$n") MB"
+  done <"$NODES"
+}
+
+cmd_node() {
+  case ${1:-} in
+    ip) [ -n "${2:-}" ] || die "usage: hubctl node ip NAME"
+        ip=$(node_ip "$2"); [ -n "$ip" ] || exit 1; echo "$ip" ;;
+    del) [ -n "${2:-}" ] || die "usage: hubctl node del NAME"
+        has "$NODES" "$2" || die "no node $2"
+        [ "$(guests_on "$2")" -eq 0 ] || die "$2 still has guests (hubctl vm del ...)"
+        lock; remove_node "$2"; logf "node del: $2"
+        echo "$2 removed (a running spoke re-joins by itself unless it runs 'lab-agent leave')" ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+cmd_token() {
+  if [ "${1:-}" = rotate ]; then
+    randhex 16 >"$TOKEN_F"; echo >>"$TOKEN_F"
+    echo "new token (members keep working; SMBIOS lab.token overrides it at hub boot):" >&2
+  fi
+  head -n 1 "$TOKEN_F"
+}
+
+# ---------------------------------------------------------------- tenants + IPAM
+tenant_subnet() { awk -v t="$1" '$1==t {print ($3 != "" ? $3 : "192.168." $2 ".0/24"); exit}' "$TENANTS"; }
+
+# addresses of a subnet the IPAM may hand out: .10 .. last-but-broadcast
+#   (.1 = gateway, reserved for a future tenant router; .2-.9 reserved for services);
+#   subnets of 32 addresses or fewer only keep .1 back
+subnet_range() {   # CIDR -> "FIRST LAST" as integers
+  _net=$(ip2int "${1%/*}") _size=$((1 << (32 - ${1#*/})))
+  if [ "$_size" -le 32 ]; then _off=2; else _off=10; fi
+  echo "$((_net + _off)) $((_net + _size - 2))"
+}
+
+ip_in_use() {   # TENANT ADDR: a guest's or an extra address
+  awk -v t="$1" -v a="$2" '$2==t && $5==a {f=1} END {exit !f}' "$VMS" ||
+    awk -v t="$1" -v a="$2" '$2==t && $1==a {f=1} END {exit !f}' "$EXTIPS" 2>/dev/null
+}
+
+ip_alloc() {   # TENANT -> next free address (lowest first)
+  _c=$(tenant_subnet "$1")
+  # shellcheck disable=SC2046   # two numbers -> two parameters
+  set -- "$1" $(subnet_range "$_c")
+  _i=$2
+  while [ "$_i" -le "$3" ]; do
+    _a=$(int2ip "$_i")
+    if ! ip_in_use "$1" "$_a"; then echo "$_a"; return 0; fi
+    _i=$((_i + 1))
+  done
+  return 1
+}
+
+ip_check() {   # TENANT ADDR [LABEL] -> ok if inside the allocatable range and free
+  _c=$(tenant_subnet "$1") _lbl=${3:---ip}
+  is_ip4 "$2" || die "$_lbl: $2 is not an IPv4 address"
+  # shellcheck disable=SC2046   # two numbers -> two parameters
+  set -- "$1" "$2" $(subnet_range "$_c")
+  _i=$(ip2int "$2")
+  [ "$_i" -ge "$3" ] && [ "$_i" -le "$4" ] || die "$_lbl: $2 is outside the allocatable range $(int2ip "$3") - $(int2ip "$4") of $_c"
+  if ip_in_use "$1" "$2"; then die "$_lbl: $2 is already used in tenant $1"; fi
+}
+
+cmd_tenant() {
+  case ${1:-} in
+    add)
+      [ $# -ge 3 ] && [ $# -le 4 ] || die "usage: hubctl tenant add NAME VNI [SUBNET]"
+      is_tname "$2" || die "tenant name: lowercase, digits, '-', max 16"
+      is_vni "$3" || die "VNI must be 1..65535"
+      sn=${4:-}
+      if [ -z "$sn" ]; then
+        [ "$3" -le 254 ] || die "VNI $3 > 254: give the subnet, e.g. hubctl tenant add $2 $3 10.88.0.0/24"
+        sn=192.168.$3.0/24
+      fi
+      is_cidr "$sn" || die "subnet $sn: want a.b.c.0/len with len 16..29, aligned"
+      lock
+      if has "$TENANTS" "$2"; then die "tenant $2 exists"; fi
+      if awk -v v="$3" '$2==v {f=1} END {exit !f}' "$TENANTS"; then die "VNI $3 already used"; fi
+      # the hub routes for every tenant: subnets must not overlap each other or the underlay
+      if cidr_overlap "$sn" "$UNDERLAY_NET/$UNDERLAY_PREFIX"; then die "subnet $sn overlaps the underlay $UNDERLAY_NET/$UNDERLAY_PREFIX"; fi
+      while read -r _ot _ov _os _; do
+        [ -n "$_ot" ] || continue
+        if cidr_overlap "$sn" "${_os:-192.168.$_ov.0/24}"; then die "subnet $sn overlaps tenant $_ot (${_os:-192.168.$_ov.0/24})"; fi
+      done <"$TENANTS"
+      echo "$2 $3 $sn ${TENANT_INTERNET:-on}" >>"$TENANTS"
+      cmd_apply
+      sync_tenant_nets "$TENANTS"
+      poke
+      logf "tenant add: $2 $3 $sn"
+      echo "tenant $2: VNI $3, subnet $sn, gateway $(gw_of "$sn"), internet ${TENANT_INTERNET:-on}, jump account t-$2, $(wc -l <"$NODES" | tr -d ' ') spoke tunnel(s)" ;;
+    set)
+      [ $# -eq 4 ] && { [ "$3" = internet ] || [ "$3" = policy ]; } ||
+        die "usage: hubctl tenant set NAME internet on|off | policy POLICY|default"
+      has "$TENANTS" "$2" || die "no tenant $2"
+      if [ "$3" = policy ]; then
+        lock
+        [ -e "$POLICIES" ] || : >"$POLICIES"
+        del_line "$POLICIES" "$2"
+        if [ "$4" = default ]; then
+          echo "tenant $2: placement policy default ($SCHED_DEFAULT)"
+        else
+          is_policy "$4" || die "policy: a-z, 0-9, '-', '_'"
+          [ "$4" = builtin ] || [ -n "$(sched_plugin "$4")" ] || die "no plug-in '$4' in $SCHED_DIR (hubctl sched list)"
+          echo "$2 $4" >>"$POLICIES"
+          echo "tenant $2: placement policy $4"
+        fi
+        logf "tenant set: $2 policy $4"
+        exit 0
+      fi
+      case $4 in on|off) ;; *) die "internet: on or off" ;; esac
+      lock
+      awk -v t="$2" -v i="$4" '$1==t {$4=i} {print}' "$TENANTS" >"$TENANTS.tmp" && mv "$TENANTS.tmp" "$TENANTS"
+      fw_apply
+      logf "tenant set: $2 internet $4"
+      echo "tenant $2: internet $4" ;;
+    del)
+      [ $# -eq 2 ] || die "usage: hubctl tenant del NAME"
+      has "$TENANTS" "$2" || die "no tenant $2"
+      [ -z "$(awk -v t="$2" '$2==t' "$VMS")" ] || die "tenant $2 still has guests"
+      lock
+      del_line "$TENANTS" "$2"
+      [ ! -e "$POLICIES" ] || del_line "$POLICIES" "$2"
+      sync_tenant_nets "$TENANTS"
+      cmd_apply
+      poke
+      logf "tenant del: $2"
+      echo "tenant $2 removed" ;;
+    list|"")
+      printf '%-16s %-6s %-18s %-15s %-8s %-6s %s\n' TENANT VNI SUBNET GATEWAY INTERNET GUESTS HUB-TUNNELS
+      while read -r t v _; do
+        [ -n "$t" ] || continue
+        g=$(awk -v t="$t" '$2==t' "$VMS" | wc -l | tr -d ' ')
+        tun=""
+        for d in /sys/class/net/g"$v"-*; do [ -e "$d" ] && tun="$tun${d##*/} "; done
+        printf '%-16s %-6s %-18s %-15s %-8s %-6s %s\n' "$t" "$v" "$(tenant_subnet "$t")" "$(gw_of "$(tenant_subnet "$t")")" \
+          "$(tenant_internet "$t")" "$g" "${tun:--}"
+      done <"$TENANTS" ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+cmd_ips() {   # [TENANT]
+  printf '%-16s %-18s %-16s %-17s %s\n' TENANT SUBNET ADDRESS MAC GUEST
+  while read -r t _ _; do
+    [ -n "$t" ] || continue
+    if [ -n "${1:-}" ] && [ "$1" != "$t" ]; then continue; fi
+    sn=$(tenant_subnet "$t")
+    { awk -v t="$t" -v s="$sn" '$2==t {printf "%-16s %-18s %-16s %-17s %s\n", t, s, $5, $7, $1}' "$VMS"
+      awk -v t="$t" -v s="$sn" '$2==t {printf "%-16s %-18s %-16s %-17s %s\n", t, s, $1, "-", "(extra" ($3 != "-" ? ":" $3 : "") ")"}' \
+        "$EXTIPS" 2>/dev/null; } | sort -t. -k4,4n
+    nxt=$(ip_alloc "$t" || echo "(subnet full)")
+    printf '%-16s %-18s %-16s %-17s %s\n' "$t" "$sn" "$nxt" "" "<- next free"
+  done <"$TENANTS"
+}
+
+# ---------------------------------------------------------------- extra addresses, tenant ports, floating IPs
+# An extra address comes from the tenant's allocatable range like a guest's, but belongs to no
+# guest (dnsmasq hands out reserved addresses only, so no one gets it by DHCP): a service address
+# that MetalLB or keepalived announces, or a second address set inside a guest.
+# Tenant ports and floating IPs point at a TARGET of the tenant: a guest (by name) or one of the
+# tenant's addresses (a guest's or an extra one). cluster.sh edge on the main PC forwards them.
+# A floating IP is 1:1 NAT on the main PC; its target's traffic goes back through the main PC
+# (routing table FIP_TABLE here), so replies and the target's own connections leave from it.
+is_note() { printf '%s' "$1" | grep -Eq '^[a-z0-9._-]{1,32}$'; }
+is_port() { is_num "$1" && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+in_range() { [ -n "$2" ] && [ "$1" -ge "${2%-*}" ] && [ "$1" -le "${2#*-}" ]; }   # N LO-HI
+
+target_addr() {   # TENANT TARGET -> its address; nothing if not a guest or address of that tenant
+  if is_ip4 "$2"; then
+    awk -v t="$1" -v a="$2" '$2==t && $5==a {print a; exit}' "$VMS"
+    awk -v t="$1" -v a="$2" '$2==t && $1==a {print a; exit}' "$EXTIPS" 2>/dev/null
+  else
+    awk -v t="$1" -v g="$2" '$1==g && $2==t {print $5; exit}' "$VMS"
+  fi | head -n 1
+}
+
+fip_targets() {   # "TENANT ADDRESS" of every attached floating IP
+  [ -e "$FIPS" ] || return 0
+  awk '$3 != "-" {print $2, $3}' "$FIPS" | while read -r _ft _fg; do
+    _fa=$(target_addr "$_ft" "$_fg")
+    [ -z "$_fa" ] || echo "$_ft $_fa"
+  done
+}
+
+pool_addrs() {   # FLOATING_POOL "A-B,C ..." -> one address per line
+  printf '%s\n' "${FLOATING_POOL:-}" | tr ', ' '\n\n' | while read -r _r; do
+    [ -n "$_r" ] || continue
+    _lo=${_r%-*} _hi=${_r#*-}
+    if ! is_ip4 "$_lo" || ! is_ip4 "$_hi"; then echo "warning: FLOATING_POOL: bad entry $_r" >&2; continue; fi
+    _i=$(ip2int "$_lo") _e=$(ip2int "$_hi")
+    if [ $((_e - _i)) -gt 1024 ]; then echo "warning: FLOATING_POOL: $_r has over 1024 addresses" >&2; continue; fi
+    while [ "$_i" -le "$_e" ]; do int2ip "$_i"; _i=$((_i + 1)); done
+  done
+}
+
+# drop what points at a tenant, guest or address that is gone (under the lock)
+net_prune() {
+  for _f in "$EXTIPS" "$TPORTS" "$FIPS"; do [ -e "$_f" ] || : >"$_f"; done
+  awk 'FILENAME == ARGV[1] {t[$1] = 1; next} ($2 in t)' "$TENANTS" "$EXTIPS" >"$EXTIPS.tmp"
+  mv "$EXTIPS.tmp" "$EXTIPS"
+  : >"$TPORTS.tmp"
+  while read -r _p _pr _t _g _to; do
+    [ -n "$_p" ] || continue
+    if [ -n "$TENANT_PORTS" ] && [ -n "$(target_addr "$_t" "$_g")" ]; then
+      echo "$_p $_pr $_t $_g $_to" >>"$TPORTS.tmp"
+    else
+      logf "port $_p released: $_t $_g is gone"
+    fi
+  done <"$TPORTS"
+  mv "$TPORTS.tmp" "$TPORTS"
+  : >"$FIPS.tmp"
+  while read -r _a _t _g; do
+    [ -n "$_a" ] || continue
+    if ! has "$TENANTS" "$_t"; then logf "fip $_a back in the pool: tenant $_t is gone"; continue; fi
+    if [ "$_g" != - ] && [ -z "$(target_addr "$_t" "$_g")" ]; then logf "fip $_a detached: $_g is gone"; _g=-; fi
+    echo "$_a $_t $_g" >>"$FIPS.tmp"
+  done <"$FIPS"
+  mv "$FIPS.tmp" "$FIPS"
+  chmod 644 "$EXTIPS" "$TPORTS" "$FIPS"
+}
+
+# the hub's half of a floating IP: its target's traffic leaves through the main PC, which
+# translates it to the floating IP (one "ip rule" per target, table FIP_TABLE)
+fip_route() {
+  _want=$(fip_targets | awk '{print $2}' | sort -u | tr '\n' ' ')
+  _have=$(ip -4 rule show 2>/dev/null | awk -v t="$FIP_TABLE" '$2 == "from" && $NF == t {print $3}' | sort -u | tr '\n' ' ')
+  for _a in $_want; do
+    case " $_have " in *" $_a "*) ;; *)
+      step "floating IP target $_a: its traffic goes through the main PC $LABPC_IP"
+      ip rule add from "$_a" lookup "$FIP_TABLE" priority 1222 ;;
+    esac
+  done
+  for _a in $_have; do
+    case " $_want " in *" $_a "*) ;; *)
+      step "floating IP target $_a: detached"
+      ip rule del from "$_a" lookup "$FIP_TABLE" priority 1222 2>/dev/null || true ;;
+    esac
+  done
+  [ -n "$_want" ] || return 0
+  _uif=${HUB_UNDERLAY_IF:-eth1}
+  if ! ip -4 route show table "$FIP_TABLE" 2>/dev/null | grep -q "^default via $LABPC_IP "; then
+    step "routing table $FIP_TABLE: default via the main PC"
+    ip route replace default via "$LABPC_IP" dev "$_uif" table "$FIP_TABLE"
+  fi
+  # campus sources arrive on the underlay, but the hub's own route to them is the uplink
+  if [ "$(sysctl -n "net.ipv4.conf.$_uif.rp_filter" 2>/dev/null)" != 2 ]; then
+    step "loose reverse-path filter on $_uif (floating IP traffic from campus)"
+    sysctl -qw "net.ipv4.conf.$_uif.rp_filter=2"
+  fi
+}
+
+cmd_ip() {
+  case ${1:-} in
+    add)
+      shift
+      [ $# -ge 1 ] || die "usage: hubctl ip add TENANT [ADDR] [--note WORD]"
+      t=$1 a="" note=-; shift
+      while [ $# -gt 0 ]; do
+        case $1 in
+          --note) note=${2:?}; shift ;;
+          -*) die "ip add: unknown option $1" ;;
+          *) a=$1 ;;
+        esac
+        shift
+      done
+      has "$TENANTS" "$t" || die "no tenant $t"
+      [ "$note" = - ] || is_note "$note" || die "--note: one word of a-z 0-9 . _ - (max 32)"
+      lock
+      if [ -n "$a" ]; then ip_check "$t" "$a" ADDR; else a=$(ip_alloc "$t") || die "tenant $t: no free address in $(tenant_subnet "$t")"; fi
+      echo "$a $t $note" >>"$EXTIPS"; chmod 644 "$EXTIPS"
+      logf "ip add: $a tenant=$t note=$note"
+      echo "$a" ;;
+    del)
+      [ $# -eq 2 ] || die "usage: hubctl ip del ADDR"
+      t=$(field "$EXTIPS" "$2" 2)
+      [ -n "$t" ] || die "no extra address $2 (hubctl ips)"
+      lock
+      del_line "$EXTIPS" "$2"
+      net_prune
+      fip_route
+      fw_apply
+      logf "ip del: $2 tenant=$t"
+      echo "$2 released" ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+tport_alloc() {
+  _p=${TENANT_PORTS%-*}
+  while [ "$_p" -le "${TENANT_PORTS#*-}" ]; do
+    has "$TPORTS" "$_p" || { echo "$_p"; return 0; }
+    _p=$((_p + 1))
+  done
+  return 1
+}
+
+cmd_port() {
+  case ${1:-} in
+    add)
+      shift
+      [ $# -ge 3 ] || die "usage: hubctl port add TENANT TARGET PORT [--proto tcp|udp] [--at CAMPUS_PORT]"
+      [ -n "$TENANT_PORTS" ] || die "tenant ports are off (TENANT_PORTS is empty in cluster.conf)"
+      t=$1 g=$2 to=$3 pr=tcp at=""; shift 3
+      while [ $# -gt 0 ]; do
+        case $1 in
+          --proto) pr=${2:?}; shift ;;
+          --at) at=${2:?}; shift ;;
+          *) die "port add: unexpected '$1'" ;;
+        esac
+        shift
+      done
+      has "$TENANTS" "$t" || die "no tenant $t"
+      is_port "$to" || die "PORT: 1-65535"
+      case $pr in tcp|udp) ;; *) die "--proto: tcp or udp" ;; esac
+      is_ip4 "$g" || is_tname "$g" || die "TARGET: a guest name or an address"
+      [ -n "$(target_addr "$t" "$g")" ] || die "$g is not a guest or address of tenant $t (hubctl ips $t)"
+      lock
+      if awk -v t="$t" -v g="$g" -v to="$to" -v pr="$pr" '$3==t && $4==g && $5==to && $2==pr {f=1} END {exit !f}' "$TPORTS"; then
+        die "$g:$to/$pr already has a campus port (hubctl port list $t)"
+      fi
+      if [ -n "$at" ]; then
+        is_port "$at" && in_range "$at" "$TENANT_PORTS" || die "--at: one of TENANT_PORTS ($TENANT_PORTS)"
+        if has "$TPORTS" "$at"; then die "campus port $at is taken"; fi
+      else
+        at=$(tport_alloc) || die "no free campus port in $TENANT_PORTS"
+      fi
+      echo "$at $pr $t $g $to" >>"$TPORTS"; chmod 644 "$TPORTS"
+      logf "port add: $at/$pr -> $t $g:$to"
+      echo "$at" ;;
+    del)
+      [ $# -eq 2 ] || die "usage: hubctl port del CAMPUS_PORT"
+      has "$TPORTS" "$2" || die "no tenant port $2"
+      lock
+      del_line "$TPORTS" "$2"
+      logf "port del: $2"
+      echo "campus port $2 released" ;;
+    list|"")
+      [ $# -eq 0 ] || shift
+      printf '%-6s %-5s %-16s %-16s %-16s %s\n' PORT PROTO TENANT TARGET ADDRESS TO
+      [ -e "$TPORTS" ] || return 0
+      while read -r p pr t g to; do
+        [ -n "$p" ] || continue
+        if [ -n "${1:-}" ] && [ "$1" != "$t" ]; then continue; fi
+        a=$(target_addr "$t" "$g")
+        printf '%-6s %-5s %-16s %-16s %-16s %s\n' "$p" "$pr" "$t" "$g" "${a:--}" "$to"
+      done <"$TPORTS" ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+cmd_fip() {
+  case ${1:-} in
+    alloc)
+      [ $# -ge 2 ] && [ $# -le 3 ] || die "usage: hubctl fip alloc TENANT [ADDR]"
+      has "$TENANTS" "$2" || die "no tenant $2"
+      [ -n "${FLOATING_POOL:-}" ] || die "no floating IPs: FLOATING_POOL is empty in cluster.conf"
+      lock
+      pool=$(pool_addrs)
+      if [ -n "${3:-}" ]; then
+        printf '%s\n' "$pool" | grep -qxF "$3" || die "$3 is not in FLOATING_POOL ($FLOATING_POOL)"
+        if has "$FIPS" "$3"; then die "floating IP $3 is booked by tenant $(field "$FIPS" "$3" 2)"; fi
+        a=$3
+      else
+        a=$(printf '%s\n' "$pool" | awk 'FILENAME == ARGV[1] {u[$1] = 1; next} $1 != "" && !($1 in u) {print; exit}' "$FIPS" -)
+        [ -n "$a" ] || die "the floating IP pool is used up ($FLOATING_POOL)"
+      fi
+      echo "$a $2 -" >>"$FIPS"; chmod 644 "$FIPS"
+      logf "fip alloc: $a tenant=$2"
+      echo "$a" ;;
+    assoc)
+      [ $# -eq 3 ] || die "usage: hubctl fip assoc FIP TARGET"
+      t=$(field "$FIPS" "$2" 2)
+      [ -n "$t" ] || die "no floating IP $2 (hubctl fip alloc TENANT)"
+      is_ip4 "$3" || is_tname "$3" || die "TARGET: a guest name or an address"
+      a=$(target_addr "$t" "$3")
+      [ -n "$a" ] || die "$3 is not a guest or address of tenant $t (hubctl ips $t)"
+      lock
+      o=$(awk -v f="$2" '$1 != f && $3 != "-" {print $1, $2, $3}' "$FIPS" | while read -r _of _ot _og; do
+            if [ "$(target_addr "$_ot" "$_og")" = "$a" ]; then echo "$_of"; fi; done | head -n 1)
+      [ -z "$o" ] || die "$3 ($a) already has floating IP $o"
+      awk -v f="$2" -v g="$3" '$1==f {$3=g} {print}' "$FIPS" >"$FIPS.tmp" && mv "$FIPS.tmp" "$FIPS"
+      chmod 644 "$FIPS"
+      fip_route
+      fw_apply
+      logf "fip assoc: $2 -> $t $3 ($a)"
+      echo "$2 -> $3 ($a)" ;;
+    dissoc)
+      [ $# -eq 2 ] || die "usage: hubctl fip dissoc FIP"
+      t=$(field "$FIPS" "$2" 2)
+      [ -n "$t" ] || die "no floating IP $2"
+      lock
+      awk -v f="$2" '$1==f {$3="-"} {print}' "$FIPS" >"$FIPS.tmp" && mv "$FIPS.tmp" "$FIPS"
+      chmod 644 "$FIPS"
+      fip_route
+      fw_apply
+      logf "fip dissoc: $2"
+      echo "$2 detached (still booked for tenant $t)" ;;
+    release)
+      [ $# -eq 2 ] || die "usage: hubctl fip release FIP"
+      t=$(field "$FIPS" "$2" 2)
+      [ -n "$t" ] || die "no floating IP $2"
+      lock
+      del_line "$FIPS" "$2"
+      fip_route
+      fw_apply
+      logf "fip release: $2 tenant=$t"
+      echo "$2 back in the pool" ;;
+    list|"")
+      [ $# -eq 0 ] || shift
+      printf '%-16s %-16s %-16s %s\n' FLOATING TENANT TARGET ADDRESS
+      [ -e "$FIPS" ] || : >"$FIPS"
+      while read -r f t g; do
+        [ -n "$f" ] || continue
+        if [ -n "${1:-}" ] && [ "$1" != "$t" ]; then continue; fi
+        a=-; [ "$g" = - ] || a=$(target_addr "$t" "$g")
+        printf '%-16s %-16s %-16s %s\n' "$f" "$t" "$g" "${a:--}"
+      done <"$FIPS"
+      [ -z "${1:-}" ] || return 0
+      pool_addrs | awk 'FILENAME == ARGV[1] {u[$1] = 1; next} $1 != "" && !($1 in u) {printf "%-16s %-16s %-16s %s\n", $1, "-", "-", "-"}' "$FIPS" - ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------- images
+register_image() {   # NAME TYPE MEM DISK USER FILE
+  sha=$(sha256sum "$6" | cut -d' ' -f1)
+  size=$(( $(stat -c %s "$6") / 1048576 ))
+  awk -v k="$1" '$1!=k' "$IMAGES" >"$IMAGES.tmp" 2>/dev/null || true
+  echo "$1 $2 $3 $4 $5 $sha $size" >>"$IMAGES.tmp"
+  mv "$IMAGES.tmp" "$IMAGES"
+  chmod 644 "$6"
+}
+
+cmd_image_add() {   # NAME URL|--file PATH [--type T] [--mem MB] [--disk SIZE] [--user LOGIN]
+  name=${1:-}; shift || true
+  is_tname "$name" || die "usage: hubctl image add NAME URL|--file PATH [--type cloud-init|cirros|none] [--mem MB] [--disk SIZE] [--user LOGIN]"
+  src="" file="" type="" mem="" disk="" user=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --file) file=${2:?}; shift ;;
+      --type) type=${2:?}; shift ;;
+      --mem) mem=${2:?}; shift ;;
+      --disk) disk=${2:?}; shift ;;
+      --user) user=${2:?}; shift ;;
+      http://*|https://*) src=$1 ;;
+      *) die "image add: unexpected '$1'" ;;
+    esac
+    shift
+  done
+  [ -n "$src$file" ] || die "image add: give a URL or --file PATH"
+  if [ -z "$type" ]; then case $name in cirros*) type=cirros ;; *) type=cloud-init ;; esac; fi
+  case $type in cloud-init|cirros|none) ;; *) die "--type: cloud-init, cirros or none" ;; esac
+  if [ -z "$mem" ]; then   # the least RAM the image needs; the cloud API refuses smaller machine types
+    case $type:$name in cirros:*) mem=192 ;; *:alpine*) mem=512 ;; *) mem=1024 ;; esac
+  fi
+  if [ -z "$disk" ]; then if [ "$type" = cirros ]; then disk=1G; else disk=10G; fi; fi
+  if [ -z "$user" ]; then case $type in cirros) user=cirros ;; *) user=ubuntu ;; esac; fi
+  is_num "$mem" || die "--mem: MB"
+  printf '%s' "$disk" | grep -Eq '^[0-9]+[MG]$' || die "--disk: e.g. 10G"
+  printf '%s' "$user" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}$' || die "--user: login name"
+  install -d -m 755 "$IMGDIR"
+  part=$IMGDIR/.$name.part
+  if [ -n "$src" ]; then
+    echo "downloading $src"
+    step "tenant image $name: download"
+    wget -O "$part" "$src" 2>&1 | tail -n 2 || true
+    [ -s "$part" ] || { rm -f "$part"; die "download failed"; }
+  else
+    [ -f "$file" ] || die "no file $file"
+    mv "$file" "$part"
+  fi
+  fmt=$(qemu-img info "$part" 2>/dev/null | sed -n 's/^file format: //p')
+  [ -n "$fmt" ] || { rm -f "$part"; die "$name: not a disk image (qemu-img info failed)"; }
+  if [ "$fmt" != qcow2 ]; then
+    echo "converting $fmt -> qcow2"
+    step "tenant image $name: $fmt -> qcow2"
+    qemu-img convert -O qcow2 "$part" "$part.qcow2" && mv "$part.qcow2" "$part"
+  fi
+  lock
+  mv "$part" "$IMGDIR/$name.qcow2"
+  register_image "$name" "$type" "$mem" "$disk" "$user" "$IMGDIR/$name.qcow2"
+  logf "image add: $name $type"
+  vs=$(qemu-img info "$IMGDIR/$name.qcow2" | sed -n 's/^virtual size: \([^ ]* [^ ]*\).*/\1/p')
+  echo "image $name: $type, $(field "$IMAGES" "$name" 7) MB file (virtual $vs), needs ${mem} MB RAM (smaller machine types are refused), ${disk} disk, login $user"
+  echo "nodes fetch it from http://$HUB_IP:$API_PORT/images/$name.qcow2 on first use"
+}
+
+cmd_image() {
+  case ${1:-list} in
+    add) shift; cmd_image_add "$@" ;;
+    del)
+      [ -n "${2:-}" ] || die "usage: hubctl image del NAME"
+      has "$IMAGES" "$2" || die "no image $2"
+      g=$(awk -v i="$2" '$4==i {print $1}' "$VMS" | tr '\n' ' ')
+      [ -z "$g" ] || die "image $2 is used by: $g"
+      lock; del_line "$IMAGES" "$2"; rm -f "$IMGDIR/$2.qcow2"; logf "image del: $2"
+      echo "image $2 removed (nodes keep their cached copy until it is unused)" ;;
+    list)
+      printf '%-14s %-10s %-8s %-6s %-8s %-9s %s\n' IMAGE TYPE RAM DISK LOGIN FILE SHA256
+      while read -r n t m d u sha sz; do
+        [ -n "$n" ] || continue
+        printf '%-14s %-10s %-8s %-6s %-8s %-9s %s\n' "$n" "$t" "${m}MB" "$d" "$u" "${sz}MB" "$(printf '%.12s' "$sha")"
+      done <"$IMAGES" ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------- guests
+sched_nodes() { if [ "${HUB_SCHEDULABLE:-yes}" = yes ]; then echo hub; fi; awk '{print $1}' "$NODES"; }
+
+builtin_pick() {   # MEM -> the built-in rule: Ready node with the most free RAM that fits MEM (or nothing)
+  best="" bestf=-1
+  for n in $(sched_nodes); do
+    is_ready "$n" || continue
+    f=$(mem_free "$n")
+    if [ "$f" -ge "$1" ] && [ "$f" -gt "$bestf" ]; then best=$n bestf=$f; fi
+  done
+  echo "$best"
+}
+
+# ---------------------------------------------------------------- placement plug-ins
+# A placement policy is a program in SCHED_DIR. It gets the request and every node on stdin
+# (format "vdc-sched 1", README-scheduler.md) and prints CHOICE NODE or NONE REASON, optionally
+# RANK/SKIP lines that explain it. hubctl checks the answer (a node the kit allows: Ready, booked
+# RAM fits) and uses the built-in rule whenever the plug-in fails, so it cannot overfill a node.
+
+sched_tmp() {   # a private temp dir for the decision files (removed when hubctl exits)
+  [ -n "${TMPD:-}" ] && return 0
+  TMPD=$(mktemp -d /tmp/hubctl.XXXXXX)
+  trap 'rm -rf "$TMPD"' EXIT
+  trap 'exit 1' INT TERM HUP PIPE      # so the EXIT trap also runs when a signal ends hubctl
+}
+disk_mb() { case $1 in *G) echo $(( ${1%G} * 1024 )) ;; *M) echo "${1%M}" ;; *) echo "${1:-0}" ;; esac; }
+is_policy() { printf '%s' "$1" | grep -Eq '^[a-z][a-z0-9_-]{0,23}$'; }
+is_group() { printf '%s' "$1" | grep -Eq '^[a-z0-9][a-z0-9-]{0,31}$'; }
+is_hint() { printf '%s' "$1" | grep -Eq '^[a-z][a-z0-9_]{0,19}=[A-Za-z0-9._:-]{1,40}$'; }
+
+sched_plugin() {   # POLICY -> path of its plug-in, or nothing
+  for f in "$SCHED_DIR/$1" "$SCHED_DIR/$1".*; do
+    if [ -f "$f" ] && [ -x "$f" ]; then echo "$f"; return; fi
+  done
+}
+
+tenant_policy() { [ -e "$POLICIES" ] && field "$POLICIES" "$1" 2 || true; }
+
+sched_policy() {   # EXPLICIT TENANT -> the policy that decides: --policy, else the tenant's, else SCHED_DEFAULT
+  if [ -n "$1" ]; then echo "$1"; return; fi
+  p=$(tenant_policy "$2")
+  echo "${p:-$SCHED_DEFAULT}"
+}
+
+sched_input() {   # TENANT NAME MEM CPUS DISK_MB IMAGE POLICY GROUP "HINTS" -> plug-in input on stdout
+  echo "# vdc-sched 1"
+  echo "REQUEST name=$2 tenant=$1 mem=$3 vcpus=$4 disk=$5 image=$6 policy=$7 group=${8:--}${9:+ $9}"
+  now=$(date +%s)
+  # what the hub knows about each node: NAME READY AGE CPUS MEM_TOTAL
+  for n in $(sched_nodes); do
+    if [ "$n" = hub ]; then
+      echo "hub 1 0 $(nproc 2>/dev/null || echo -) $(mem_total hub)"
+    else
+      if [ -e "$S/seen/$n" ]; then age=$(( now - $(stat -c %Y "$S/seen/$n") )); else age=-; fi
+      if is_ready "$n"; then r=1; else r=0; fi
+      c=$(cut -d' ' -f2 "$CAPS/$n" 2>/dev/null || true)
+      echo "$n $r $age ${c:--} $(mem_total "$n")"
+    fi
+  done >"$TMPD/sched.nodes"
+  [ -e "$POWER" ] || : >"$POWER"
+  [ -e "$GROUPS_F" ] || : >"$GROUPS_F"
+  awk -v t="$1" -v grp="${8:-}" -v need="$3" -v reserve="${GUEST_HOST_RESERVE:-512}" '
+    function host(n,   d) {               # hv<ID><NN> runs on PC <ID>; the hub on the main PC
+      if (n == "hub") return 1
+      if (n ~ /^hv[0-9][0-9][0-9]+$/) { d = substr(n, 3); return substr(d, 1, length(d) - 2) + 0 }
+      return "-"
+    }
+    FILENAME == ARGV[1] { off[$1] = 1; next }                  # power: stopped on purpose
+    FILENAME == ARGV[2] { g[$1] = $2; next }                   # groups
+    FILENAME == ARGV[3] {                                      # vms: GUEST TENANT NODE IMAGE IP MEM MAC CPUS
+      n = $3; guests[n]++; mem[n] += ($6 ? $6 : 192); vc[n] += ($8 ? $8 : 1)
+      if (!($1 in off)) run[n]++
+      if ($2 == t) { tg[n]++; htg[host(n)]++ }
+      if (grp != "" && $2 == t && g[$1] == grp) { gg[n]++; hgg[host(n)]++ }   # groups are per tenant
+      next
+    }
+    {                                                          # nodes: NAME READY AGE CPUS MEM_TOTAL
+      n = $1; h = host(n); free = $5 - reserve - mem[n]
+      if ($2 != 1) { safe = 0; why = "not_ready" (($3 != "-") ? "_seen_" $3 "s_ago" : "_never_seen") }
+      else if (free < need) { safe = 0; why = "booked_ram_" free "<" need }
+      else { safe = 1; why = "-" }
+      printf "NODE name=%s host=%s link=- safe=%d why=%s age=%s cpus=%s mem_total=%d reserve=%d", n, h, safe, why, $3, $4, $5, reserve
+      printf " booked_mem=%d booked_vcpus=%d guests=%d running=%d", mem[n], vc[n], guests[n], run[n]
+      printf " tenant_guests=%d host_tenant_guests=%d group_guests=%d host_group_guests=%d", tg[n], htg[h], gg[n], hgg[h]
+      # telemetry the spokes do not send yet: unknown
+      printf " mem_avail=- cpu_busy=- steal=- load1=- psi_cpu=- psi_mem=- psi_io=- disk_free=- kvm=-\n"
+    }' "$POWER" "$GROUPS_F" "$VMS" "$TMPD/sched.nodes"
+}
+
+# sched_decide TENANT NAME MEM CPUS DISK_MB IMAGE POLICY GROUP "HINTS"
+# -> writes the decision to $TMPD/sched.out ("vdc-sched" lines + POLICY/MODE/BUILTIN/PLACE),
+#    prints the node to use (nothing: no node), returns 1 when the policy says NONE in active mode
+sched_decide() {
+  out=$TMPD/sched.out
+  : >"$out"
+  policy=$7 plugin="" pchoice="" pnone="" pfail=""
+  builtin=$(builtin_pick "$3")
+  echo "POLICY $policy" >>"$out"; echo "MODE $SCHED_MODE" >>"$out"; echo "BUILTIN ${builtin:--}" >>"$out"
+  if [ "$SCHED_MODE" != off ] && [ "$policy" != builtin ]; then
+    plugin=$(sched_plugin "$policy")
+    if [ -z "$plugin" ]; then
+      pfail="no plug-in '$policy' in $SCHED_DIR"
+    else
+      sched_input "$@" >"$TMPD/sched.in"
+      echo "PLUGIN $plugin" >>"$out"
+      rc=0
+      timeout "$SCHED_TIMEOUT" "$plugin" <"$TMPD/sched.in" >"$TMPD/sched.plug" 2>"$TMPD/sched.err" || rc=$?
+      grep -E '^(CHOICE|NONE|RANK|SKIP)( |$)' "$TMPD/sched.plug" >>"$out" || true
+      pchoice=$(awk '$1 == "CHOICE" {print $2; exit}' "$TMPD/sched.plug")
+      pnone=$(sed -n 's/^NONE *//p' "$TMPD/sched.plug" | head -n 1)
+      if [ -n "$pchoice" ]; then
+        # the kit's own check: the plug-in may only choose a node marked safe=1
+        if ! awk -v c="$pchoice" '$1 == "NODE" && index(" " $0 " ", " name=" c " ") && index(" " $0 " ", " safe=1 ") {f=1} END {exit !f}' \
+            "$TMPD/sched.in"; then
+          pfail="chose $pchoice, which the kit does not allow (not Ready, or booked RAM does not fit)"; pchoice=""
+        fi
+      elif grep -q '^NONE' "$TMPD/sched.plug"; then
+        pnone=${pnone:-no reason given}
+      else
+        case $rc in 124|143) pfail="no answer within ${SCHED_TIMEOUT}s" ;;
+                    *) pfail="no CHOICE or NONE (exit status $rc$(head -n 1 "$TMPD/sched.err" | sed 's/^/: /'))" ;; esac
+      fi
+    fi
+  fi
+  [ -z "$pfail" ] || echo "FALLBACK $pfail" >>"$out"
+  if [ "$SCHED_MODE" = active ] && [ -n "$plugin$pfail" ]; then
+    if [ -n "$pchoice" ]; then echo "PLACE $pchoice plugin" >>"$out"; echo "$pchoice"; return 0; fi
+    if [ -n "$pnone" ] && [ -z "$pfail" ]; then echo "PLACE - none" >>"$out"; return 1; fi
+  fi
+  if [ -n "$builtin" ]; then echo "PLACE $builtin builtin" >>"$out"; echo "$builtin"
+  else echo "PLACE - none" >>"$out"; fi
+  return 0
+}
+
+sched_record() {   # GUEST TENANT MEM -> scheduler.log line + $PLACEMENT/<guest>
+  out=$TMPD/sched.out
+  mkdir -p "$PLACEMENT"; chmod 700 "$PLACEMENT"
+  { echo "GUEST $1 tenant=$2 mem=$3 time=$(date '+%F %T')"; cat "$out"; } >"$PLACEMENT/$1"
+  p=$(sed -n 's/^PLACE //p' "$out")
+  echo "$(date '+%F %T') $1 tenant=$2 mem=$3 policy=$(sed -n 's/^POLICY //p' "$out") mode=$SCHED_MODE" \
+    "place=${p% *} by=${p#* } plugin=$(awk '$1 == "CHOICE" {print $2; f = 1} $1 == "NONE" && !f {print "NONE"; f = 1} END {if (!f) print "-"}' "$out")" \
+    "builtin=$(sed -n 's/^BUILTIN //p' "$out")$(sed -n 's/^FALLBACK / fallback=/p' "$out" | tr ' ' '_' | sed 's/^_/ /')" \
+    >>"$SCHED_LOG" 2>/dev/null || true
+}
+
+pick_node() {   # TENANT NAME MEM CPUS DISK_MB IMAGE POLICY GROUP "HINTS" -> node (under the lock)
+  if ! node=$(sched_decide "$@"); then
+    sched_record "$2" "$1" "$3"
+    die "placement policy $7: $(sed -n 's/^NONE *//p' "$TMPD/sched.out" | head -n 1)"
+  fi
+  sched_record "$2" "$1" "$3"
+  [ -n "$node" ] || die "no Ready node has $3 MB RAM free (hubctl nodes)"
+  echo "$node"
+}
+
+place_args() {   # parses the options of place / sched input into globals
+  pt="-" pg="-" pmem="" pcpus=1 pdisk="" pimg="" ppol="" pgrp="" phints="" pexplain=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --tenant) pt=${2:?}; shift ;;
+      --name) pg=${2:?}; shift ;;
+      --mem) pmem=${2:?}; shift ;;
+      --cpus) pcpus=${2:?}; shift ;;
+      --disk) pdisk=${2:?}; shift ;;
+      --image) pimg=${2:?}; shift ;;
+      --policy) ppol=${2:?}; shift ;;
+      --group) pgrp=${2:?}; shift ;;
+      --hint) is_hint "${2:?}" || die "--hint KEY=VALUE: key a-z0-9_, value without spaces"; phints="$phints hint_$2"; shift ;;
+      --explain) pexplain=1 ;;
+      *) die "unknown option $1 (hubctl place --mem MB [--cpus N] [--disk SIZE] [--tenant T] [--policy P] [--group G] [--hint K=V])" ;;
+    esac
+    shift
+  done
+  if [ -z "$pmem" ] && [ -n "$pimg" ]; then pmem=$(field "$IMAGES" "$pimg" 3); fi
+  if [ -z "$pdisk" ] && [ -n "$pimg" ]; then pdisk=$(field "$IMAGES" "$pimg" 4); fi
+  is_num "${pmem:-x}" || die "--mem MB (or --image with a default size)"
+  is_num "$pcpus" || die "--cpus: a number"
+  [ -z "$ppol" ] || is_policy "$ppol" || die "--policy: a-z, 0-9, '-', '_'"
+  [ -z "$pgrp" ] || is_group "$pgrp" || die "--group: a-z, 0-9, '-'"
+  ppol=$(sched_policy "$ppol" "$pt")
+  phints=${phints# }
+}
+
+cmd_place() {
+  sched_tmp
+  place_args "$@"
+  lock
+  sched_decide "$pt" "$pg" "$pmem" "$pcpus" "$(disk_mb "${pdisk:-0}")" "${pimg:--}" "$ppol" "$pgrp" "$phints" >/dev/null || true
+  flock -u 9
+  if [ "$pexplain" = 1 ]; then cat "$TMPD/sched.out"
+  else
+    p=$(sed -n 's/^PLACE //p' "$TMPD/sched.out")
+    case $p in
+      "- none") echo "no node: $(sed -n 's/^NONE *//p' "$TMPD/sched.out" | head -n 1)" ;;
+      *) echo "${p% *}  (by the ${p#* } rule; policy $ppol, mode $SCHED_MODE)" ;;
+    esac
+  fi
+}
+
+cmd_sched() {
+  sched_tmp
+  case ${1:-list} in
+    list)
+      echo "mode      $SCHED_MODE   (cluster.conf SCHED_MODE: off | shadow | active)"
+      echo "default   $SCHED_DEFAULT   (SCHED_DEFAULT; 'builtin' = most free RAM)"
+      echo "timeout   ${SCHED_TIMEOUT}s"
+      echo "plug-ins in $SCHED_DIR:"
+      found=0
+      for f in "$SCHED_DIR"/*; do
+        [ -f "$f" ] || continue
+        found=1
+        n=${f##*/}; n=${n%.*}
+        printf '  %-12s %s%s\n' "$n" "$f" "$( [ -x "$f" ] || echo '   (not executable)')"
+      done
+      [ "$found" = 1 ] || echo "  (none)"
+      if [ -s "$POLICIES" ]; then
+        echo "tenant policies:"
+        while read -r t p; do [ -n "$t" ] && printf '  %-16s %s\n' "$t" "$p"; done <"$POLICIES"
+      fi ;;
+    input) shift; place_args "$@"
+      sched_input "$pt" "$pg" "$pmem" "$pcpus" "$(disk_mb "${pdisk:-0}")" "${pimg:--}" "$ppol" "$pgrp" "$phints" ;;
+    check)
+      [ -n "${2:-}" ] && is_policy "$2" || die "usage: hubctl sched check POLICY"
+      f=$(sched_plugin "$2")
+      [ -n "$f" ] || die "no executable plug-in '$2' in $SCHED_DIR"
+      sched_input - check 256 1 1024 - "$2" "" "" >"$TMPD/sched.in"
+      rc=0
+      timeout "$SCHED_TIMEOUT" "$f" <"$TMPD/sched.in" >"$TMPD/sched.plug" 2>"$TMPD/sched.err" || rc=$?
+      bad=$(grep -vE '^(CHOICE|NONE|RANK|SKIP)( |$)' "$TMPD/sched.plug" | grep -v '^[[:space:]]*$' | head -n 1 || true)
+      c=$(awk '$1 == "CHOICE" {print $2; exit}' "$TMPD/sched.plug")
+      problems=""
+      case $rc in 124|143) problems="$problems; no answer within ${SCHED_TIMEOUT}s" ;; 126|127) problems="$problems; cannot run it (interpreter missing? $(head -n 1 "$TMPD/sched.err"))" ;; esac
+      if [ -z "$c" ] && ! grep -q '^NONE' "$TMPD/sched.plug"; then problems="$problems; neither CHOICE nor NONE"; fi
+      if [ -n "$c" ] && ! awk -v c="$c" '$1 == "NODE" && index(" " $0 " ", " name=" c " ") && index(" " $0 " ", " safe=1 ") {f=1} END {exit !f}' "$TMPD/sched.in"; then
+        problems="$problems; chose $c, which the kit does not allow"
+      fi
+      [ -z "$bad" ] || problems="$problems; unknown output line: $bad"
+      cat "$TMPD/sched.plug"
+      if [ -n "$problems" ]; then echo "FAIL $2: ${problems#; }"; head -n 5 "$TMPD/sched.err" | sed 's/^/  stderr: /'; exit 1; fi
+      echo "ok   $2 answers on the live state (${c:-NONE})" ;;
+    log)
+      n=20
+      if [ "${2:-}" = -n ]; then n=${3:?}; is_num "$n" || die "-n: a number"; fi
+      if [ -s "$SCHED_LOG" ]; then tail -n "$n" "$SCHED_LOG"; else echo "(no placements yet)"; fi ;;
+    *) die "usage: hubctl sched list | input [place options] | check POLICY | log [-n N]" ;;
+  esac
+}
+
+new_mac() {   # unused 52:54:01:xx:xx:xx
+  while :; do
+    m=52:54:01:$(randhex 3 | sed 's/../&:/g; s/:$//')
+    awk -v m="$m" '$7==m {f=1} END {exit !f}' "$VMS" || { echo "$m"; return; }
+  done
+}
+
+cmd_vm_add() {   # TENANT NAME [NODE] [--image I] [--node N] [--ip A] [--mem MB] [--disk SIZE] [--cpus N]
+  [ $# -ge 2 ] || die "usage: hubctl vm add TENANT NAME [NODE] [--image I] [--ip A] [--mem MB] [--disk SIZE] [--cpus N]"
+  t=$1 g=$2; shift 2
+  node="" img="" ip="" mem="" disk="" cpus=1 policy="" group="" hints=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --policy) policy=${2:?}; is_policy "$policy" || die "--policy: a-z, 0-9, '-', '_'"; shift ;;
+      --group) group=${2:?}; is_group "$group" || die "--group: a-z, 0-9, '-'"; shift ;;
+      --hint) is_hint "${2:?}" || die "--hint KEY=VALUE: key a-z0-9_, value without spaces"; hints="$hints hint_$2"; shift ;;
+      --image) img=${2:?}; shift ;;
+      --node) node=${2:?}; shift ;;
+      --ip) ip=${2:?}; shift ;;
+      --mem) mem=${2:?}; shift ;;
+      --disk) disk=${2:?}; shift ;;
+      --cpus) cpus=${2:?}; shift ;;
+      -*) die "vm add: unknown option $1" ;;
+      *) node=$1 ;;
+    esac
+    shift
+  done
+  has "$TENANTS" "$t" || die "no tenant $t"
+  is_tname "$g" || die "guest name: lowercase, digits, '-', max 16"
+  [ -s "$IMAGES" ] || die "no tenant images yet (hubctl image add ...)"
+  if [ -z "$img" ]; then if has "$IMAGES" cirros; then img=cirros; else img=$(head -n 1 "$IMAGES" | cut -d' ' -f1); fi; fi
+  has "$IMAGES" "$img" || die "no image $img (hubctl images)"
+  itype=$(field "$IMAGES" "$img" 2) isha=$(field "$IMAGES" "$img" 6) iuser=$(field "$IMAGES" "$img" 5)
+  [ -n "$mem" ] || mem=$(field "$IMAGES" "$img" 3)
+  [ -n "$disk" ] || disk=$(field "$IMAGES" "$img" 4)
+  is_num "$mem" && is_num "$cpus" || die "--mem / --cpus: numbers"
+  printf '%s' "$disk" | grep -Eq '^[0-9]+[MG]$' || die "--disk: e.g. 10G"
+  sn=$(tenant_subnet "$t")
+  sched_tmp
+  policy=$(sched_policy "$policy" "$t")
+
+  # schedule + allocate under the lock, create outside it, roll back on failure
+  lock
+  if has "$VMS" "$g"; then die "guest $g exists"; fi
+  if [ -n "$node" ]; then
+    [ "$node" = hub ] || has "$NODES" "$node" || die "no node $node"
+    f=$(mem_free "$node")
+    [ "$f" -ge "$mem" ] || echo "warning: $node has $f MB RAM free by the bookings, $g asks for $mem MB (forced with --node)" >&2
+    printf 'POLICY %s\nMODE %s\nPLACE %s forced\n' "$policy" "$SCHED_MODE" "$node" >"$TMPD/sched.out"
+    sched_record "$g" "$t" "$mem"
+  else
+    node=$(pick_node "$t" "$g" "$mem" "$cpus" "$(disk_mb "$disk")" "$img" "$policy" "$group" "${hints# }")
+  fi
+  [ -e "$GROUPS_F" ] || : >"$GROUPS_F"
+  if [ -n "$group" ]; then echo "$g $group" >>"$GROUPS_F"; fi
+  if [ -n "$ip" ]; then ip_check "$t" "$ip"; else ip=$(ip_alloc "$t") || die "tenant $t: no free address in $sn"; fi
+  mac=$(new_mac)
+  echo "$g $t $node $img $ip $mem $mac $cpus" >>"$VMS"
+  ports_sync
+  guest_dhcp
+  sshp=$(guest_port "$g")
+  flock -u 9
+  logf "vm add: $g tenant=$t node=$node image=$img ip=$ip mac=$mac mem=$mem"
+  echo "placing $g (tenant $t, image $img) on $node: $ip/${sn#*/}, $mac, ${mem} MB, $disk${sshp:+, SSH port $sshp}"
+  gw=$(gw_of "$sn")
+  args="add $t $g --image $img --type $itype --sha $isha --ip $ip/${sn#*/} --mac $mac --mem $mem --cpus $cpus --disk $disk --gw $gw --dns $gw"
+  if [ -s "$KEYDIR/t-$t" ]; then args="$args --keys $(base64 <"$KEYDIR/t-$t" | tr -d '\n')"; fi
+  if [ "$node" = hub ]; then
+    # shellcheck disable=SC2086
+    lab-guest $args && ok=1 || ok=0
+  else
+    run_on "$node" "lab-agent sync >/dev/null; lab-guest $args" && ok=1 || ok=0
+  fi
+  if [ "$ok" = 0 ]; then
+    lock; del_line "$VMS" "$g"; del_line "$GROUPS_F" "$g"; rm -f "$PLACEMENT/$g"; ports_sync
+    die "creating $g on $node failed (address $ip released)"
+  fi
+  case $itype in
+    none) echo "note: image type 'none' gets no seed - $ip is reserved but must be configured inside the guest" ;;
+    *) echo "login on the console: $iuser / ${GUEST_PASSWORD:-vdclab}   (hubctl vm console $g)"
+       if [ -n "$sshp" ]; then echo "ssh from campus: ssh -p $sshp $iuser@<lab PC's campus address>"; fi ;;
+  esac
+}
+
+# ---------------------------------------------------------------- tenant SSH keys
+key_fp() { ssh-keygen -lf "$1" 2>/dev/null | awk '{print $2}'; }   # FILE (one key) -> SHA256:...
+fp_norm() { printf '%s' "${1#SHA256:}" | tr -- '-_' '+/'; }          # accept URL-safe form too
+
+cmd_key() {
+  case ${1:-} in
+    add)
+      [ $# -ge 3 ] || die "usage: hubctl key add TENANT 'ssh-ed25519 AAAA... comment'"
+      t=$2; shift 2; k=$*
+      has "$TENANTS" "$t" || die "no tenant $t"
+      case $k in
+        ssh-ed25519\ *|ssh-rsa\ *|ecdsa-sha2-nistp*\ *|sk-ssh-ed25519@openssh.com\ *|sk-ecdsa-sha2-nistp256@openssh.com\ *) ;;
+        *) die "not an SSH public key (expected ssh-ed25519 AAAA..., ssh-rsa ..., ecdsa-sha2-...)" ;;
+      esac
+      case $k in *"
+"*) die "one key per call" ;; esac
+      tmp=$(mktemp); printf '%s\n' "$k" >"$tmp"
+      fp=$(key_fp "$tmp"); rm -f "$tmp"
+      [ -n "$fp" ] || die "ssh-keygen does not accept this key"
+      jump_sync
+      f=$KEYDIR/t-$t
+      lock
+      while IFS= read -r l; do
+        [ -n "$l" ] || continue
+        tmp=$(mktemp); printf '%s\n' "$l" >"$tmp"
+        if [ "$(key_fp "$tmp")" = "$fp" ]; then rm -f "$tmp"; die "key $fp is already registered for $t"; fi
+        rm -f "$tmp"
+      done <"$f"
+      printf '%s\n' "$k" >>"$f"; chmod 644 "$f"
+      logf "key add: $t $fp"
+      echo "$fp" ;;
+    del)
+      [ $# -eq 3 ] || die "usage: hubctl key del TENANT FINGERPRINT"
+      has "$TENANTS" "$2" || die "no tenant $2"
+      f=$KEYDIR/t-$2 want=$(fp_norm "$3") found=0
+      lock
+      : >"$f.tmp"
+      while IFS= read -r l; do
+        [ -n "$l" ] || continue
+        tmp=$(mktemp); printf '%s\n' "$l" >"$tmp"
+        if [ "$(fp_norm "$(key_fp "$tmp")")" = "$want" ]; then found=1; else printf '%s\n' "$l" >>"$f.tmp"; fi
+        rm -f "$tmp"
+      done <"$f"
+      [ "$found" = 1 ] || { rm -f "$f.tmp"; die "no key $3 for tenant $2"; }
+      mv "$f.tmp" "$f"; chmod 644 "$f"
+      logf "key del: $2 $3"
+      echo "removed" ;;
+    list)
+      [ $# -eq 2 ] || die "usage: hubctl keys TENANT"
+      has "$TENANTS" "$2" || die "no tenant $2"
+      printf '%-50s %-8s %s\n' FINGERPRINT TYPE COMMENT
+      [ -s "$KEYDIR/t-$2" ] || return 0
+      # ssh-keygen -l: "BITS FINGERPRINT COMMENT... (TYPE)"
+      ssh-keygen -lf "$KEYDIR/t-$2" | awk '{t=$NF; gsub(/[()]/, "", t); c=""; for (i = 3; i < NF; i++) c = c (c ? " " : "") $i; printf "%-50s %-8s %s\n", $2, t, (c ? c : "-")}' ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------- web consoles (ttyd)
+# ttyd serves one guest's serial console as a web terminal, on the underlay only, under
+# /console/<SID>/ with basic-auth CRED. The cloud API proxies it to the browser; the hub
+# firewall lets only the lab PC reach these ports. One browser session, then it exits.
+cmd_console() {
+  case ${1:-} in
+    start)
+      [ $# -eq 4 ] || die "usage: hubctl console start GUEST SID CRED"
+      has "$VMS" "$2" || die "no guest $2"
+      printf '%s' "$3" | grep -Eq '^[a-f0-9]{16,64}$' || die "SID: 16-64 hex characters"
+      printf '%s' "$4" | grep -Eq '^[A-Za-z0-9_-]{12,64}$' || die "CRED: 12-64 of A-Z a-z 0-9 _ -"
+      command -v ttyd >/dev/null || die "ttyd is not installed on the hub (apk add ttyd, or cluster.sh update)"
+      install -d -m 700 "$CONSOLES"
+      lock
+      lo=${WEBCONSOLE_PORTS%-*} hi=${WEBCONSOLE_PORTS#*-}
+      listening=$(netstat -ltn 2>/dev/null | awk 'NR > 2 {n = split($4, a, ":"); print a[n]}')
+      port="" p=$lo
+      while [ "$p" -le "$hi" ]; do
+        if ! printf '%s\n' "$listening" | grep -qx "$p" && ! cat "$CONSOLES"/* 2>/dev/null | grep -q "^$p "; then port=$p; break; fi
+        p=$((p + 1))
+      done
+      [ -n "$port" ] || die "no free web console port in $WEBCONSOLE_PORTS"
+      step "web console of $2 on port $port"
+      setsid timeout -s TERM $(( ${WEBCONSOLE_MINUTES:-60} * 60 )) \
+        ttyd -i "$HUB_UNDERLAY_IF" -p "$port" -b "/console/$3" -c "lab:$4" -W -o \
+             -t "titleFixed=$2 - vdc-cluster" /usr/local/sbin/hubctl vm console "$2" \
+        >>"$LAB_LOG/console.log" 2>&1 </dev/null &
+      echo "$port $! $2" >"$CONSOLES/$3"
+      flock -u 9
+      i=0
+      while [ $i -lt 10 ] && ! netstat -ltn 2>/dev/null | grep -q ":$port "; do sleep 1; i=$((i + 1)); done
+      netstat -ltn 2>/dev/null | grep -q ":$port " || { rm -f "$CONSOLES/$3"; die "ttyd did not start (see $LAB_LOG/console.log)"; }
+      logf "console start: $2 sid=$3 port=$port"
+      echo "$port" ;;
+    stop)
+      [ $# -eq 2 ] || die "usage: hubctl console stop SID"
+      [ -f "$CONSOLES/$2" ] || die "no console $2"
+      read -r _ pid _ <"$CONSOLES/$2"
+      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+      rm -f "$CONSOLES/$2"
+      logf "console stop: $2"
+      echo "stopped" ;;
+    list|"")
+      printf '%-34s %-6s %s\n' SID PORT GUEST
+      for f in "$CONSOLES"/*; do
+        [ -f "$f" ] || continue
+        read -r port pid g <"$f"
+        if kill -0 "$pid" 2>/dev/null; then printf '%-34s %-6s %s\n' "${f##*/}" "$port" "$g"; else rm -f "$f"; fi
+      done ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+# power: the node does it with virsh; the hub remembers who should stay off (POWER)
+power_set() {   # GUEST on|off
+  lock
+  [ -e "$POWER" ] || : >"$POWER"
+  del_line "$POWER" "$1"
+  [ "$2" = on ] || echo "$1 off" >>"$POWER"
+  flock -u 9
+}
+vm_state() { run_on "$1" "virsh domstate $2" 2>/dev/null | head -n 1; }
+vm_power() {   # start|stop|reboot GUEST NODE
+  st=$(vm_state "$3" "$2") || st=""
+  [ -n "$st" ] || die "$3 is unreachable, or has no guest $2"
+  case $1 in
+    start)
+      power_set "$2" on
+      if [ "$st" = running ]; then echo "$2 is already running on $3"; return 0; fi
+      run_on "$3" "virsh -q start $2" >/dev/null || die "starting $2 on $3 failed"
+      logf "vm start: $2 on $3"
+      echo "$2 started on $3" ;;
+    stop)
+      power_set "$2" off
+      if [ "$st" != running ]; then echo "$2 is already $st on $3"; return 0; fi
+      # ACPI power button first, like a real server; pull the plug if the OS ignores it
+      run_on "$3" "virsh -q shutdown $2" >/dev/null 2>&1 || true
+      i=0
+      while [ $i -lt "${GUEST_STOP_WAIT:-60}" ] && [ "$(vm_state "$3" "$2")" = running ]; do sleep 2; i=$((i + 2)); done
+      if [ "$(vm_state "$3" "$2")" = running ]; then
+        run_on "$3" "virsh -q destroy $2" >/dev/null 2>&1 || true
+        how="forced off after ${GUEST_STOP_WAIT:-60}s"
+      else
+        how="shut down"
+      fi
+      logf "vm stop: $2 on $3 ($how)"
+      echo "$2 $how on $3" ;;
+    reboot)
+      power_set "$2" on
+      if [ "$st" != running ]; then
+        run_on "$3" "virsh -q start $2" >/dev/null || die "starting $2 on $3 failed"
+        logf "vm reboot: $2 on $3 (was $st: started)"
+        echo "$2 was $st: started on $3"; return 0
+      fi
+      run_on "$3" "virsh -q reboot $2" >/dev/null 2>&1 || run_on "$3" "virsh -q reset $2" >/dev/null ||
+        die "rebooting $2 on $3 failed"
+      logf "vm reboot: $2 on $3"
+      echo "$2 rebooting on $3" ;;
+  esac
+}
+
+# after a node restarts: start every guest on NODE that should run (not stopped with vm stop)
+cmd_autostart() {
+  n=${1:-hub}
+  [ -e "$POWER" ] || : >"$POWER"
+  awk -v n="$n" 'NR == FNR {off[$1] = 1; next} $3 == n && !($1 in off) {print $1}' "$POWER" "$VMS" |
+    while read -r g; do
+      [ "$(vm_state "$n" "$g")" = "shut off" ] || continue
+      if run_on "$n" "virsh -q start $g" >/dev/null 2>&1; then logf "autostart: $g on $n"
+      else echo "warning: autostart of $g on $n failed" >&2; fi
+    done
+}
+
+cmd_vm() {
+  case ${1:-} in
+    add) shift; cmd_vm_add "$@" ;;
+    del)
+      [ $# -eq 2 ] || die "usage: hubctl vm del NAME"
+      node=$(field "$VMS" "$2" 3)
+      [ -n "$node" ] || die "no guest $2"
+      run_on "$node" "lab-guest del $2" || echo "warning: $node unreachable, removing from registry" >&2
+      lock
+      del_line "$VMS" "$2"
+      [ ! -e "$POWER" ] || del_line "$POWER" "$2"
+      [ ! -e "$GROUPS_F" ] || del_line "$GROUPS_F" "$2"
+      rm -f "$PLACEMENT/$2"
+      ports_sync
+      net_prune
+      guest_dhcp
+      fip_route
+      fw_apply
+      logf "vm del: $2 (address, SSH port and tenant ports released, floating IP detached)" ;;
+    placement)
+      [ $# -eq 2 ] || die "usage: hubctl vm placement NAME"
+      has "$VMS" "$2" || die "no guest $2"
+      if [ -s "$PLACEMENT/$2" ]; then cat "$PLACEMENT/$2"
+      else echo "no placement record for $2 (placed before the scheduler kept one)"; fi ;;
+    info)
+      [ $# -eq 2 ] || die "usage: hubctl vm info NAME"
+      has "$VMS" "$2" || die "no guest $2"
+      awk -v g="$2" '$1==g' "$VMS" | while read -r g t n i a m mac c; do
+        sn=$(tenant_subnet "$t")
+        echo "guest    $g"
+        echo "tenant   $t  (VNI $(field "$TENANTS" "$t" 2), subnet $sn)"
+        echo "node     $n  ($(node_ip "$n"))"
+        echo "image    ${i:-cirros}  ($(field "$IMAGES" "${i:-cirros}" 2))"
+        echo "address  ${a:--}/${sn#*/}   MAC ${mac:--}"
+        echo "size     ${m:-192} MB RAM, ${c:-1} vCPU"
+        echo "gateway  $(gw_of "$sn")  (DNS too), internet $(tenant_internet "$t")"
+        echo "login    $(field "$IMAGES" "${i:-cirros}" 5) / ${GUEST_PASSWORD:-vdclab}   (hubctl vm console $g)"
+        p=$(guest_port "$g")
+        [ -z "$p" ] || echo "ssh      ssh -p $p $(field "$IMAGES" "${i:-cirros}" 5)@<lab PC>   (campus port $p)"
+        echo "jump     ssh -J t-$t@<lab PC>:${JUMP_PORT:-45222} $(field "$IMAGES" "${i:-cirros}" 5)@$a"
+      done ;;
+    start|stop|reboot)
+      [ $# -eq 2 ] || die "usage: hubctl vm $1 NAME"
+      node=$(field "$VMS" "$2" 3)
+      [ -n "$node" ] || die "no guest $2"
+      vm_power "$1" "$2" "$node" ;;
+    console)
+      [ $# -eq 2 ] || die "usage: hubctl vm console NAME"
+      node=$(field "$VMS" "$2" 3)
+      [ -n "$node" ] || die "no guest $2"
+      if [ "$node" = hub ]; then exec virsh console "$2"; fi
+      # shellcheck disable=SC2086
+      exec ssh -t $SSH_OPTS "root@$(node_ip "$node")" virsh console "$2" ;;
+    list|"")
+      printf '%-14s %-12s %-8s %-10s %-16s %-6s %s\n' GUEST TENANT NODE IMAGE ADDRESS RAM STATE
+      while read -r g t n i a m _; do
+        [ -n "$g" ] || continue
+        st=$(run_on "$n" "virsh domstate $g" 2>/dev/null | head -n 1) || st=unreachable
+        printf '%-14s %-12s %-8s %-10s %-16s %-6s %s\n' "$g" "$t" "$n" "${i:-cirros}" "${a:--}" "${m:-192}" "${st:-unknown}"
+      done <"$VMS" ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+case ${1:-help} in
+  nodes) cmd_nodes ;;
+  node) shift; cmd_node "$@" ;;
+  token) shift; cmd_token "$@" ;;
+  tenant) shift; cmd_tenant "$@" ;;
+  tenants) cmd_tenant list ;;
+  ips) shift; cmd_ips "$@" ;;
+  ip) shift; cmd_ip "$@" ;;
+  port) shift; cmd_port "$@" ;;
+  fip) shift; cmd_fip "$@" ;;
+  fips) shift; cmd_fip list "$@" ;;
+  key) shift; cmd_key "$@" ;;
+  keys) shift; cmd_key list "$@" ;;
+  console) shift; cmd_console "$@" ;;
+  consoles) cmd_console list ;;
+  image) shift; cmd_image "$@" ;;
+  images) cmd_image list ;;
+  vm) shift; cmd_vm "$@" ;;
+  vms) cmd_vm list ;;
+  ports)
+    lock; ports_sync; flock -u 9
+    printf '%-14s %-12s %-16s %s\n' GUEST TENANT ADDRESS PORT
+    awk 'NR == FNR {p[$1] = $2; next} ($1 in p) {printf "%-14s %-12s %-16s %s\n", $1, $2, $5, p[$1]}' "$PORTS" "$VMS" ;;
+  place) shift; cmd_place "$@" ;;
+  sched) shift; cmd_sched "$@" ;;
+  exec) shift; [ $# -ge 2 ] || die "usage: hubctl exec NODE CMD..."; n=$1; shift; run_on "$n" "$*" ;;
+  apply) lock; cmd_apply ;;
+  init) cmd_init ;;
+  libvirt-sync) sync_tenant_nets "$TENANTS" ;;
+  _api) shift; api "$@" ;;
+  autostart) shift; cmd_autostart "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac
