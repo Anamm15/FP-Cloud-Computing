@@ -2,6 +2,7 @@
 import json, os, socket, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 import vdc_meter as M
 
@@ -19,6 +20,12 @@ DATA = {
     "/provider/tenants": [{"name": "tenant-a", "internet": True}, {"name": "tenant-b", "internet": False}],
     "/provider/tunnels": [{"id": "t1", "vm": "a1", "protocol": "http"}, {"id": "t2", "vm": "a1", "protocol": "ssh"},
                           {"id": "t3", "vm": "b1", "protocol": "http"}],
+    "/addon/containers?state=true": [
+        {"tenant": "tenant-a", "name": "web", "cpus": 0.25, "mem_mb": 128, "status": "running", "state": "running"},
+        {"tenant": "tenant-a", "name": "done", "cpus": 1, "mem_mb": 512, "status": "running", "state": "exited"},
+        {"tenant": "tenant-a", "name": "lost", "cpus": 1, "mem_mb": 512, "status": "running", "state": "unknown"},
+        {"tenant": "tenant-a", "name": "new", "cpus": 1, "mem_mb": 512, "status": "creating", "state": "running"},
+        {"tenant": "tenant-b", "name": "web", "cpus": 0.5, "mem_mb": 256, "status": "stopped", "state": "running"}],
     "/provider/users": [{"username": "alice", "tenant": "tenant-a"}, {"username": "al2", "tenant": "tenant-a"},
                         {"username": "bob", "tenant": "tenant-b"}, {"username": "meter", "tenant": None}],
 }
@@ -70,6 +77,8 @@ class MeterTest(unittest.TestCase):
         cfg["db"] = os.path.join(cls.tmp, "meter.db")
         for m in cfg["metrics"]:
             m["enabled"] = True                                    # the example command too
+            if m["name"] == "container-vcpu":
+                m["command"] = f"VDC_CONTAINERS={cfg['api']} {m['command']}"
         cfg["metrics"] += [
             {"name": "vcpu", "source": "vm", "value": "vcpus", "when": "running", "per": "hour", "price": 0.004},
             {"name": "volume", "source": "command", "kind": "amount", "unit": "GB", "price": 0.05,
@@ -119,6 +128,12 @@ class MeterTest(unittest.TestCase):
         # tunnels: counted per VM and given the VM's tenant
         self.assertEqual(got[("tunnels", "tenant-a", "a1")][0], 2)
         self.assertEqual(got[("tunnels", "tenant-b", "b1")][0], 1)
+        self.assertAlmostEqual(got[("tunnels", "tenant-b", "b1")][2], h * 10)
+        containers = {(tenant, resource): values for (metric, tenant, resource), values in got.items()
+                      if metric == "container-vcpu"}
+        self.assertEqual(containers, {("tenant-a", "ctr:web"): (0.25, 0.25 * h, 0.25 * h * 25),
+                                      ("tenant-b", "ctr:web"): (0.5, 0.5 * h, 0.5 * h * 25)})
+        self.assertTrue(any("container-vcpu: Docker state unknown for 1 container" in line for line in logs))
         # internet: tenant-wide, only where it is on
         self.assertEqual(got[("internet", "tenant-a", "-")][0], 1)
         self.assertNotIn(("internet", "tenant-b", "-"), got)
@@ -139,13 +154,54 @@ class MeterTest(unittest.TestCase):
         self.assertAlmostEqual(disk_a1["cost"], round(2 * 5 * (5 / 60) / 730 * 0.10, 4))
         traffic = next(m for m in r["metrics"] if m["metric"] == "volume")
         self.assertEqual((traffic["quantity"], traffic["unit"]), (7.0, "GB"))
+        containers = next(m for m in r["metrics"] if m["metric"] == "container-vcpu")
+        self.assertEqual((containers["quantity"], containers["unit"], containers["cost"]), (0.125, "vCPU-hour", 3.125))
         self.assertAlmostEqual(r["total_cost"], round(sum(l["cost"] for l in r["lines"]), 4), places=3)
-        # gauges only in the rate: tunnels 3*0.01 + internet 0.002 + accounts 3/730 + vcpu 2*0.004 + disk 12*0.1/730
-        self.assertAlmostEqual(r["rate_per_hour"], 0.03 + 0.002 + 3 / 730 + 0.008 + 12 * 0.1 / 730, places=5)
+        hourly = 3 * 10 + 0.75 * 25 + 0.002 + 3 / 730 + 0.008 + 12 * 0.1 / 730
+        self.assertAlmostEqual(r["rate_per_hour"], hourly, places=5)
+        self.assertEqual(r["currency"], "IDR")
         ra = M.report(self.cfg, now - timedelta(hours=1), now + timedelta(minutes=1), "tenant-a")
         self.assertEqual({l["tenant"] for l in ra["lines"]}, {"tenant-a"})
         self.assertEqual(M.report(self.cfg, now + timedelta(minutes=2))["lines"], [])     # nothing after now
         self.assertEqual(r["days"][-1]["date"], now.strftime("%Y-%m-%d"))
+
+    def test_container_rate_applies_to_fractional_vcpu_hours(self):
+        metric = next(m for m in self.cfg["metrics"] if m["name"] == "container-vcpu")
+        cfg = {**self.cfg, "interval_minutes": 30, "metrics": [{**metric, "price": 20}]}
+        rows = M.sample_once(cfg, self.api, save=False, log=lambda _: None)
+        self.assertEqual({row[4]: (row[7], row[9]) for row in rows},
+                         {"tenant-a": (0.125, 2.5), "tenant-b": (0.25, 5.0)})
+
+    def test_cli_preview_and_report_in_idr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "meter-idr.db")
+            path = os.path.join(tmp, "metrics.json")
+            metrics = [m for m in self.cfg["metrics"] if m["name"] in {"tunnels", "container-vcpu"}]
+            with open(path, "w") as f:
+                json.dump({**self.cfg, "db": db, "metrics": metrics}, f)
+            cmd = [sys.executable, "vdc_meter.py", "--config", path]
+            env = {**os.environ, "VDC_METER_USER": "meter", "VDC_METER_PASSWORD": USERS["meter"][0]}
+            checked = subprocess.check_output(cmd + ["--check", "--tenant", "tenant-b"], text=True, env=env)
+            self.assertIn("COST (IDR)", checked)
+            self.assertIn("one round of 5 min: 1.875000 IDR", checked)
+            self.assertNotIn("tenant-a", checked)
+            self.assertFalse(os.path.exists(db))
+
+            for _ in range(6):
+                subprocess.check_output(cmd + ["--once"], text=True, env=env)
+            usage = json.loads(subprocess.check_output(cmd + ["--report", "--tenant", "tenant-b"], text=True))
+            self.assertEqual((usage["currency"], usage["total_cost"]), ("IDR", 11.25))
+            self.assertEqual({m["metric"]: (m["quantity"], m["cost"]) for m in usage["metrics"]},
+                             {"container-vcpu": (0.25, 6.25), "tunnels": (0.5, 5)})
+
+            with patch.dict(DATA, {"/provider/tunnels": [], "/addon/containers?state=true": [
+                {"tenant": "tenant-b", "name": "web", "cpus": 0.5, "mem_mb": 256,
+                 "status": "stopped", "state": "exited"}]}):
+                checked = subprocess.check_output(cmd + ["--check", "--tenant", "tenant-b"], text=True, env=env)
+                self.assertIn("one round of 5 min: 0.000000 IDR", checked)
+                subprocess.check_output(cmd + ["--once"], text=True, env=env)
+            usage = json.loads(subprocess.check_output(cmd + ["--report", "--tenant", "tenant-b"], text=True))
+            self.assertEqual(usage["total_cost"], 11.25)
 
     def test_5_portal_addon_endpoints(self):
         port = free_port()
@@ -165,12 +221,16 @@ class MeterTest(unittest.TestCase):
             self.assertEqual(get("/addon/usage")[0], 401)
             code, m = get("/addon/metrics", "alice")
             self.assertEqual(code, 200)
+            self.assertEqual(m["currency"], "IDR")
+            self.assertEqual({x["name"]: x["price"] for x in m["metrics"] if x["name"] in {"tunnels", "container-vcpu"}},
+                             {"tunnels": 10, "container-vcpu": 25})
             self.assertTrue(all("command" not in x for x in m["metrics"]))   # commands are not shown
             self.assertNotIn("echo", json.dumps(m))
             code, r = get("/addon/usage?tenant=tenant-b", "alice")      # a consumer sees only her tenant
             self.assertEqual(code, 200)
             self.assertEqual({l["tenant"] for l in r["lines"]}, {"tenant-a"})
             code, r = get("/addon/usage?tenant=tenant-b", "meter")
+            self.assertEqual(r["currency"], "IDR")
             self.assertEqual({l["tenant"] for l in r["lines"]}, {"tenant-b"})
             code, r = get("/addon/usage", "tari")                       # the auditor sees all
             self.assertEqual({l["tenant"] for l in r["lines"]}, {"tenant-a", "tenant-b"})

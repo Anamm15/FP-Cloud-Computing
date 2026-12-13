@@ -132,15 +132,15 @@ as last month, as *usage since its start minus usage since its end*, line by lin
 per day the same way, one report per day boundary. The result is the same as summing the
 metering samples of that period.
 
-Prices are plain numbers in the API. The currency symbol is a console setting (account menu →
-Console settings), kept in the browser. The login token stays in the browser tab, so closing the
-tab logs out.
+Enter prices in rupiah. The API stores numeric amounts and the portal formats them as `Rp`.
+Billing reports and invoice CSV exports include an `IDR` currency code. The login token stays
+in the browser tab, so closing the tab logs out.
 
 ## Additional metrics: vdc_meter.py
 
 The kit charges VM running hours at the machine type's price. `vdc_meter.py` adds charges for
 other things, defined in `metrics.json`, each with its own price. It gets its data from the cloud
-API and keeps its own database (`state/meter.db`), so the kit is not changed. The console shows
+API and keeps its own database (`state/meter-idr.db`). The console shows
 the charges in the billing pages, on invoices and in the price lists, next to the VM hours.
 
 The kit's own reports (`/tenant/usage`, `/provider/usage`, `/audit/metering`) still show VM hours
@@ -153,14 +153,15 @@ API. Create one for it in the console (Accounts → Create account, role provide
 
 ```sh
 export VDC_METER_USER=meter VDC_METER_PASSWORD='<its password>'
-python3 vdc_meter.py --check          # one round, nothing saved: what each metric would charge
+python3 vdc_meter.py --check --tenant tenant-a  # preview one round in IDR without saving
 python3 vdc_meter.py                  # every interval_minutes, until stopped
 python3 portal.py --api http://<lab-pc>:36100 --meter-config metrics.json
 ```
 
 `--once` takes one round and exits, for cron or a systemd timer. `--password-file FILE` reads the
 password from a file instead of the environment. `--report --since 2026-11-01 --tenant tenant-a`
-prints the totals as JSON.
+prints the totals as JSON with `currency: IDR`. See the [billing smoke test](../services/catalog/README.md#billing-smoke-test)
+for expected amounts and a comparison with the portal.
 
 Like the kit's meter, it counts what it sees on each round. While the meter is not running,
 nothing is metered.
@@ -171,7 +172,7 @@ nothing is metered.
 {
   "api": "http://127.0.0.1:36100",
   "interval_minutes": 5,
-  "db": "state/meter.db",
+  "db": "state/meter-idr.db",
   "metrics": [
     {"name": "disk", "label": "Disk, allocated", "source": "vm", "value": "disk_gb",
      "when": "always", "kind": "gauge", "per": "month", "unit": "GB-month", "price": 0.10}

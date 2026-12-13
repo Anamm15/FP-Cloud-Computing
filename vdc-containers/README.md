@@ -199,16 +199,10 @@ in `state/packer`. Start from the same Alpine cloud image you gave the kit's `im
 ## Billing
 
 The hosts are VMs, so the kit already bills their running hours at their machine type's price.
-To bill the containers themselves, add a metric to `vdc_meter.py` (vdc-portal) that runs
-`examples/containers.py`:
-
-```json
-{"name": "container-vcpu", "label": "Container vCPU", "source": "command",
- "command": "VDC_CONTAINERS=http://127.0.0.1:8091 python3 /path/to/vdc-containers/examples/containers.py cpus",
- "kind": "gauge", "per": "hour", "unit": "vCPU-hour", "price": 0.01}
-```
-
-`cpus` meters each running container's vCPUs, `mem_gb` its memory, `count` 1 per container.
+The portal's `container-vcpu` metric charges Rp25 per allocated vCPU-hour for managed containers
+while Docker reports them running. Set `VDC_CONTAINERS` on the meter process if the add-on runs at
+an address other than `http://127.0.0.1:8091`. See the [catalog billing guide](../services/catalog/README.md#billing-and-metering)
+for setup and verification.
 
 ## What a host runs
 

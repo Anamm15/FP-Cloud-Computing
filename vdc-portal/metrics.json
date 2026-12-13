@@ -1,7 +1,7 @@
 {
   "api": "http://127.0.0.1:36100",
   "interval_minutes": 5,
-  "db": "state/meter.db",
+  "db": "state/meter-idr.db",
   "metrics": [
     {
       "name": "disk",
@@ -23,7 +23,18 @@
       "kind": "gauge",
       "per": "hour",
       "unit": "tunnel-hour",
-      "price": 0.01
+      "price": 10
+    },
+    {
+      "name": "container-vcpu",
+      "label": "Container vCPU",
+      "description": "managed container service, per allocated vCPU while Docker reports it running",
+      "source": "command",
+      "command": "python3 ../vdc-containers/examples/containers.py cpus",
+      "kind": "gauge",
+      "per": "hour",
+      "unit": "vCPU-hour",
+      "price": 25
     },
     {
       "name": "internet",

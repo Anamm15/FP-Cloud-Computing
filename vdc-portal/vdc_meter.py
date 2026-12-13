@@ -27,6 +27,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+CURRENCY = "IDR"
 HOURS_PER_MONTH = 730
 SOURCES = ("vm", "tunnels", "tenant", "command")
 VM_VALUES = ("count", "vcpus", "mem_gb", "disk_gb")
@@ -57,7 +58,7 @@ def load_config(path):
     base = os.path.dirname(os.path.abspath(path))
     cfg.setdefault("api", os.environ.get("VDC_API", "http://127.0.0.1:36100"))
     cfg.setdefault("interval_minutes", 5)
-    db = cfg.get("db", "state/meter.db")
+    db = cfg.get("db", "state/meter-idr.db")
     cfg["db"] = db if os.path.isabs(db) else os.path.join(base, db)
     names = set()
     for m in cfg.get("metrics", []):
@@ -163,7 +164,7 @@ def vm_selected(v, when):
     return when == "always" or (when == "running" and running) or (when == "stopped" and not running)
 
 
-def measure(m, snap, api, cfg):
+def measure(m, snap, api, cfg, log=print):
     """[(tenant, vm, value)] for one metric now; vm is "-" for a tenant-wide value"""
     src, out = m["source"], []
     if src == "vm":
@@ -193,6 +194,8 @@ def measure(m, snap, api, cfg):
                            env=env, cwd=HERE)
         if r.returncode:
             raise RuntimeError(f"command exited {r.returncode}: {r.stderr.strip()[:300]}")
+        if r.stderr.strip():
+            log(f"{iso(utcnow())} metric {m['name']}: {r.stderr.strip()[:300]}")
         for line in r.stdout.splitlines():                   # TENANT VM VALUE per line
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
@@ -240,7 +243,7 @@ def sample_once(cfg, api, save=True, log=print):
         if not m.get("enabled", True):
             continue
         try:
-            vals = measure(m, snap, api, cfg)
+            vals = measure(m, snap, api, cfg, log=log)
         except Exception as e:                               # one bad metric does not stop the others
             log(f"{iso(utcnow())} metric {m['name']}: {e}")
             continue
@@ -261,7 +264,8 @@ def report(cfg, since=None, until=None, tenant=None):
     """totals per metric and VM, per day, and the current rate, for [since, until)"""
     until = parse_time(until) or (utcnow() + timedelta(seconds=1))   # rounds are stamped to the second
     since = parse_time(since) or (until - timedelta(days=30))
-    out = dict(since=iso(since), until=iso(until), lines=[], metrics=[], days=[], total_cost=0.0, rate_per_hour=0.0)
+    out = dict(currency=CURRENCY, since=iso(since), until=iso(until), lines=[], metrics=[], days=[], total_cost=0.0,
+               rate_per_hour=0.0)
     if not os.path.exists(cfg["db"]):
         return out
     c = connect(cfg["db"])
@@ -306,7 +310,8 @@ def main():
     ap.add_argument("--once", action="store_true", help="one round, then exit")
     ap.add_argument("--check", action="store_true", help="one round without saving; print what it would charge")
     ap.add_argument("--report", action="store_true", help="print the totals from the database")
-    ap.add_argument("--since"), ap.add_argument("--until"), ap.add_argument("--tenant")
+    ap.add_argument("--since"), ap.add_argument("--until")
+    ap.add_argument("--tenant", help="show only this tenant in --check or --report")
     ap.add_argument("--user", default=os.environ.get("VDC_METER_USER"))
     ap.add_argument("--password-file", help="a file holding the password (instead of VDC_METER_PASSWORD)")
     a = ap.parse_args()
@@ -326,10 +331,13 @@ def main():
             raise SystemExit(f"vdc-meter: the API at {cfg['api']} does not answer ({getattr(e, 'reason', e)})")
     if a.check:
         rows = sample_once(cfg, api, save=False)
-        print(f"{'METRIC':14} {'TENANT':14} {'VM':12} {'VALUE':>10} {'QUANTITY':>12} {'UNIT':14} {'COST':>10}")
+        if a.tenant:
+            rows = [row for row in rows if row[4] == a.tenant]
+        cost_header = f"COST ({CURRENCY})"
+        print(f"{'METRIC':14} {'TENANT':14} {'RESOURCE':12} {'VALUE':>10} {'QUANTITY':>12} {'UNIT':14} {cost_header:>12}")
         for name, _, unit, _, t, vm, value, q, _, cost in rows:
-            print(f"{name:14} {t:14} {vm:12} {value:10.3f} {q:12.6f} {unit:14} {cost:10.6f}")
-        print(f"one round of {cfg['interval_minutes']} min: {sum(r[-1] for r in rows):.6f}")
+            print(f"{name:14} {t:14} {vm:12} {value:10.3f} {q:12.6f} {unit:14} {cost:12.6f}")
+        print(f"one round of {cfg['interval_minutes']} min: {sum(r[-1] for r in rows):.6f} {CURRENCY}")
         return
     names = ", ".join(m["name"] for m in cfg.get("metrics", []) if m.get("enabled", True)) or "none"
     print(f"vdc-meter: API {cfg['api']} as {a.user}, every {cfg['interval_minutes']} min, metrics: {names}; "
@@ -338,7 +346,7 @@ def main():
         t0 = time.time()
         try:
             rows = sample_once(cfg, api)
-            print(f"{iso(utcnow())} sampled {len(rows)} value(s), {sum(r[-1] for r in rows):.6f}", flush=True)
+            print(f"{iso(utcnow())} sampled {len(rows)} value(s), {sum(r[-1] for r in rows):.6f} {CURRENCY}", flush=True)
         except (urllib.error.URLError, OSError) as e:        # the API is down: try again next round
             print(f"{iso(utcnow())} API not reachable: {getattr(e, 'reason', e)}", flush=True)
         if a.once:

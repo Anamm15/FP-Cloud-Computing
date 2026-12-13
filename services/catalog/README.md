@@ -16,7 +16,7 @@ Run these commands from the repository root, in separate terminals:
 ```bash
 ./services/catalog/start-containers.sh --check
 ./services/catalog/start-containers.sh
-python3 vdc-portal/portal.py --addon containers=http://127.0.0.1:8091
+python3 vdc-portal/portal.py --meter-config vdc-portal/metrics.json --addon containers=http://127.0.0.1:8091
 ```
 
 The add-on listens on loopback. Users reach it through the portal and sign in with their
@@ -63,6 +63,54 @@ Use `--env-file path/to/env.json` for a JSON object of environment variables, in
 take a command after `--`. Add `CONTAINER_API=http://127.0.0.1:8080/addon/containers`
 to run through the portal proxy.
 
+## Billing and metering
+
+| Usage | What the meter counts | Rate in this repository |
+| --- | --- | --- |
+| VM-hour | A VM observed running by the Cloud API meter | `lab-micro` Rp50, `lab-basic` Rp75, and `lab-standard` Rp150. Check the deployed `price_per_hour` values with `GET /provider/flavors`. |
+| Container vCPU-hour | The configured CPU limit of each managed container observed running in Docker | Rp25 per allocated vCPU-hour. This is a service fee equal to one third of `lab-standard`'s Rp150 ÷ 2 vCPUs. The host VM's running hours appear separately. The rate is close to the Rp26 per vCPU-hour CPU component in the [PAAS.ID Standard tier](https://www.paas.id/pricing). |
+| Tunnel-hour | Each open Cloudflare tunnel observed through `GET /provider/tunnels` | Rp10 per tunnel-hour, 20% of `lab-micro`'s hourly price. This covers the VDC tunnel service. [Cloudflare Quick Tunnels](https://developers.cloudflare.com/workers/wrangler/commands/tunnel/#tunnel-quick-start) are free. |
+
+### Run the meters
+
+Start the Cloud API with `sudo ./cluster.sh cloud start` from `vdc-cluster`. This starts the VM meter
+with the API. Start the Container API as described above. Set the config's `api` and pass `--api`
+to the portal if the Cloud API uses a different address. Set
+`VDC_CONTAINERS` on the add-on meter if the Container API uses a different address. Run the
+following from the repository root with a provider account for the meter and its password in
+`VDC_METER_PASSWORD` or a `--password-file`:
+
+```bash
+python3 vdc-portal/vdc_meter.py --user meter --check
+python3 vdc-portal/vdc_meter.py --user meter
+python3 vdc-portal/portal.py --meter-config vdc-portal/metrics.json --addon containers=http://127.0.0.1:8091
+```
+
+Run the last two commands in separate terminals or as supervised services. Use one instance of each
+meter. The VM meter and the portal meter both sample every five minutes by default. With fixed
+interval sampling, brief activity between two observations can be missed, and a repeated run can
+count the same time twice. The portal's `disk` and `internet` metrics are also enabled by default;
+disable them in the validation config if the test invoice should include only the three rows above.
+
+For the switch to IDR, the portal and meter both read `vdc-portal/state/meter-idr.db` by default
+when using `metrics.json`. If a deployment uses a custom config, copy over the new rates and use
+a fresh database path before restarting the portal and meter. Keep the previous database for
+historical records. New IDR reports start at the first sample in the new database.
+
+### Review the invoice
+
+Multiply each quantity by its unit rate and add the line amounts. A running hour of `ctr-micro`
+costs Rp6.25, `ctr-basic` costs Rp12.50, and `ctr-standard` and `ctr-large` each cost Rp25. The portal
+displays amounts in rupiah and includes `IDR` in billing CSV exports. Register numeric rates
+already denominated in rupiah with both the Cloud API and the add-on meter.
+
+Compare VM results from `GET /tenant/usage` or `GET /provider/usage` with add-on results from
+`GET /addon/usage` or `python3 vdc-portal/vdc_meter.py --report --since <start> --until <end> --tenant <name>`.
+In the portal, use **Billing → Reports** and **Invoices** to compare the same tenant and UTC period.
+Monitor the logs for the last successful collection and errors per source, including unknown Docker
+state. Check for missing or repeated intervals and compare the quantities with recorded start and
+stop times before using invoices for payment.
+
 ## Tests
 
 ```bash
@@ -73,3 +121,71 @@ to run through the portal proxy.
 For a live smoke test, run the Nginx command as a Developer or Project tenant. Confirm that
 the job finishes, the container reports `running` with 0.25 vCPU and 128 MB, and the internal address
 and host port return the Nginx welcome page from the tenant network or the lab PC.
+
+### Billing smoke test
+
+Use a fresh Developer or Project test tenant `tenant-b` on a test cluster. Run a `lab-basic` VM
+named `b1` with a harmless test HTTP page and open one public HTTP tunnel to it. Run one container
+named `web` with flavor `ctr-basic` on its automatically created `lab-standard` host. Make sure the
+VMs and container are running and the tunnel is open. Keep the same resources active for six
+five-minute samples of each meter within the same UTC month.
+
+Use a separate portal meter database with only container and tunnel metrics. From the repository
+root, set `BILLING_API` to the Cloud API URL and use a provider meter account for `--check`:
+
+```bash
+BILLING_API=http://127.0.0.1:36100
+mkdir -p vdc-portal/state
+BILLING_CONFIG=$(mktemp "$PWD/vdc-portal/state/billing-check.XXXXXX")
+jq --arg api "$BILLING_API" --arg db "$BILLING_CONFIG.db" '
+  .api = $api | .db = $db | .metrics |= map(select(.name == "tunnels" or .name == "container-vcpu"))
+' vdc-portal/metrics.json > "$BILLING_CONFIG"
+python3 vdc-portal/vdc_meter.py -c "$BILLING_CONFIG" --user meter --check --tenant tenant-b
+```
+
+The preview only reads the live state. It should show the following add-on rows and leave the test
+database empty or absent:
+
+```text
+METRIC         TENANT         RESOURCE          VALUE     QUANTITY UNIT             COST (IDR)
+tunnels        tenant-b       b1                1.000     0.083333 tunnel-hour        0.833333
+container-vcpu tenant-b       ctr:web           0.500     0.041667 vCPU-hour           1.041667
+one round of 5 min: 1.875000 IDR
+```
+
+Start `python3 vdc-portal/vdc_meter.py -c "$BILLING_CONFIG" --user meter` and, in a separate
+terminal using the same config path, start the test portal:
+
+```bash
+python3 vdc-portal/portal.py --api "$BILLING_API" --meter-config "$BILLING_CONFIG" \
+  --bind 127.0.0.1 --port 8085 --addon containers=http://127.0.0.1:8091
+```
+
+After six successful samples in the test window, query the add-on totals and the VM usage for that
+tenant. Set `BILLING_SINCE` to the UTC start of the window and `BILLING_TOKEN` to a provider token:
+
+```bash
+python3 vdc-portal/vdc_meter.py -c "$BILLING_CONFIG" --report --since "$BILLING_SINCE" --tenant tenant-b |
+  jq '{currency, metrics: [.metrics[] | {metric, quantity, unit, cost}], total_cost}'
+curl -fsSG -H "Authorization: Bearer $BILLING_TOKEN" \
+  --data-urlencode 'tenant=tenant-b' --data-urlencode "since=$BILLING_SINCE" "$BILLING_API/provider/usage" |
+  jq '{lines: [.lines[] | {vm, flavor, vm_hours, cost}], total_cost}'
+```
+
+In the test portal, sign in as the tenant and open **Billing → Pricing**. Confirm **Rp25 / vCPU-hour**
+and **Rp10 / tunnel-hour**. Compare **Billing → Reports** and **Invoices** for the test period with
+the CLI amounts below. The CSV export should have `IDR` in the `currency` column.
+
+| Resource | Quantity after six samples | Cost (IDR) |
+| --- | ---: | ---: |
+| `b1` (`lab-basic`) | 0.5 VM-hour | 37.50 |
+| Container host (`lab-standard`) | 0.5 VM-hour | 75.00 |
+| `ctr:web` (`ctr-basic`) | 0.25 vCPU-hour | 6.25 |
+| One public tunnel to `b1` | 0.5 tunnel-hour | 5.00 |
+| VM subtotal | | 112.50 |
+| Add-on subtotal | | 11.25 |
+| Portal total | | 123.75 |
+
+Finally, stop the container and close the tunnel. A subsequent `--check --tenant tenant-b` should
+show no meter rows and `0.000000 IDR` for that round. Confirm that the stored add-on subtotal stays
+at Rp11.25 after another sample. Stop the test VMs and confirm their VM hours also stop increasing.

@@ -54,11 +54,11 @@ class Handler(BaseHTTPRequestHandler):
         if not getattr(self.server, "quiet", False):
             sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
-    def send(self, code, body, ctype, extra=()):
+    def send(self, code, body, ctype, extra=(), *, cache_control="no-cache"):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", cache_control)
         for k, v in extra:
             self.send_header(k, v)
         self.end_headers()
@@ -69,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             with open(os.path.join(HERE, "index.html"), "rb") as f:
-                return self.send(200, f.read(), "text/html; charset=utf-8")
+                return self.send(200, f.read(), "text/html; charset=utf-8", cache_control="no-store")
         if path == "/config.json":
             return self.send(200, json.dumps({"api": self.public}).encode(), "application/json")
         if path == "/catalog.json":
@@ -148,7 +148,7 @@ class Handler(BaseHTTPRequestHandler):
         path, _, qs = self.path.partition("?")
         q = {k: v[-1] for k, v in urllib.parse.parse_qs(qs).items()}
         if path == "/addon/metrics":
-            return jsend(200, {"interval_minutes": self.meter_cfg["interval_minutes"],
+            return jsend(200, {"currency": vdc_meter.CURRENCY, "interval_minutes": self.meter_cfg["interval_minutes"],
                                "metrics": vdc_meter.public_metrics(self.meter_cfg)})
         if path == "/addon/usage":
             tenant = me.get("tenant") if me.get("role") == "consumer" else (q.get("tenant") or None)

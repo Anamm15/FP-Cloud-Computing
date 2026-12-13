@@ -257,7 +257,6 @@ const cap = s => s ? s[0].toUpperCase() + s.slice(1) : s;
 const S = {                                         // session state
   token: sessionStorage.getItem("vdc.token"),
   me: null,
-  cur: localStorage.getItem("vdc.currency") || "$",
   flavors: null,
   renderSeq: 0,
   holdRefresh: false,                               // true on form pages: a finished job must not wipe the form
@@ -282,8 +281,10 @@ function ago(s) {
 }
 function until(s) { const d = T(s); if (!d) return "—"; const m = Math.round((d - Date.now()) / 60000);
   return m <= 0 ? "expired" : m < 60 ? `${m} min left` : `${Math.floor(m / 60)} h ${m % 60} min left`; }
-const money = (v, dp = 2) => S.cur + (Number(v) || 0).toLocaleString(undefined, {minimumFractionDigits: dp, maximumFractionDigits: dp});
-const rate = v => money(v, Number(v) < 0.1 ? 4 : 3);
+const CURRENCY = "IDR";
+const money = (v, dp = 2) => (Number(v) || 0).toLocaleString("id-ID", {
+  style: "currency", currency: CURRENCY, minimumFractionDigits: dp, maximumFractionDigits: dp});
+const rate = v => money(v, Number.isInteger(Number(v)) ? 0 : 4);
 const mem = mb => mb == null ? "—" : mb >= 1024 ? `${+(mb / 1024).toFixed(1)} GB` : `${mb} MB`;
 const num = (v, dp = 2) => (Number(v) || 0).toLocaleString(undefined, {maximumFractionDigits: dp});
 const HOURS_PER_MONTH = 730;
@@ -746,19 +747,11 @@ ACT["user-menu"] = () => {
   m.dataset.kind = "user";
   m.innerHTML = html`<div class="mh"><div style="display:flex;gap:12px;align-items:center"><span class="avatar" style="background:var(--blue);color:#fff">${S.me.username[0].toUpperCase()}</span>
     <div><b>${S.me.username}</b><div class="small muted">${S.me.role}${S.me.tenant ? " · " + S.me.tenant : ""}${S.me.tenant_admin ? " · tenant admin" : ""}</div></div></div></div>
-    <a class="mi" data-act="settings">${ico("settings")}Console settings</a>
     <a class="mi" href="${apiUrl("/docs")}" target="_blank">${ico("doc")}API documentation</a>
     <a class="mi" data-act="logout">${ico("logout")}Log out</a>`.s;
   m.classList.remove("hidden");
 };
 ACT.logout = () => logout("You are logged out.");
-ACT.settings = async () => {
-  $("#menu").classList.add("hidden");
-  await modal({title: "Console settings", ok: "Save", body: html`
-    <div class="f"><label>Currency symbol for prices</label><input type="text" name="cur" value="${S.cur}" maxlength="5">
-    <div class="hint">The API stores plain numbers; this only changes how they are shown (kept in this browser).</div></div>`,
-    onOk: v => { S.cur = v.cur || "$"; localStorage.setItem("vdc.currency", S.cur); route(true); }});
-};
 
 /* ---- search: pages of the menu, plus VMs and tenants the user can see */
 let searchCache = null;
@@ -1250,7 +1243,7 @@ ACT["flavor-edit"] = async d => {
     <div class="f row"><div><label class="flabel">vCPUs</label><input class="inp" type="number" name="vcpus" min="1" max="64" value="${f.vcpus}"></div>
       <div><label class="flabel">RAM (MB)</label><input class="inp" type="number" name="mem_mb" min="64" value="${f.mem_mb}"></div>
       <div><label class="flabel">Disk (GB)</label><input class="inp" type="number" name="disk_gb" min="1" value="${f.disk_gb}"></div></div>
-    <div class="f"><label>Price per hour (${S.cur})</label><input type="number" name="price_per_hour" step="0.0001" min="0" value="${f.price_per_hour}"></div>`,
+    <div class="f"><label>Price per hour (${CURRENCY})</label><input type="number" name="price_per_hour" step="0.0001" min="0" value="${f.price_per_hour}"></div>`,
     onOk: v => api(`/provider/flavors/${enc(v.name.trim())}`, {method: "PUT", body: {name: v.name.trim(), vcpus: +v.vcpus, mem_mb: +v.mem_mb, disk_gb: +v.disk_gb, price_per_hour: +v.price_per_hour}})})) {
     S.flavors = null; toast("Machine type saved"); route(true);
   }
@@ -1611,7 +1604,7 @@ function budgetBar(forecast, cost) {
 }
 ACT.budget = async () => {
   const b = +localStorage.getItem(budgetKey()) || "";
-  if (await modal({title: "Monthly budget", body: html`<div class="f"><label>Budget per month (${S.cur})</label><input type="number" step="0.01" min="0" name="b" value="${b}">
+  if (await modal({title: "Monthly budget", body: html`<div class="f"><label>Budget per month (${CURRENCY})</label><input type="number" step="0.01" min="0" name="b" value="${b}">
     <div class="hint">An alert threshold for yourself, kept in this browser. It does not stop VMs; quotas do that. Empty: no budget.</div></div>`,
     onOk: v => { if (+v.b > 0) localStorage.setItem(budgetKey(), +v.b); else localStorage.removeItem(budgetKey()); }})) route(true);
 };
@@ -1724,7 +1717,8 @@ ACT["csv-report"] = () => {
                ...arows.map(r => ({item: r.label, key: by === "vm" ? r.vm : by === "tenant" ? r.tenant : r.metric, tenant: by === "flavor" ? "" : r.tenant,
                                    quantity: +r.quantity.toFixed(6), unit: r.unit, cost: r.cost.toFixed(4)}))];
   ACT.dl({file: `vdc-cost-${by}-${per.label.replace(/\W+/g, "-")}.csv`, type: "text/csv",
-    text: csv(["item", "key", "tenant", "flavor", "vms", "vm_hours", "vcpu_hours", "ram_gb_hours", "quantity", "unit", "cost"], all)});
+    text: csv(["item", "key", "tenant", "flavor", "vms", "vm_hours", "vcpu_hours", "ram_gb_hours", "quantity", "unit", "cost", "currency"],
+      all.map(r => ({...r, currency: CURRENCY})))});
 };
 
 async function invoicesPage(_, q) {
@@ -1779,7 +1773,7 @@ async function invoiceView({month}, q) {
         {empty: "Nothing metered by the add-on in this period.", foot: [{v: "Additional metrics"}, ...Array(tenant ? 3 : 4).fill({v: ""}), {v: money(A.total_cost), cls: "right"}]})}
       <div class="qrow" style="margin-top:16px;font-size:16px;border-top:2px solid var(--text);padding-top:10px"><b>Total</b><b>${money(r.total_cost + A.total_cost)}</b></div>` : ""}
     <p class="small muted" style="margin-top:24px">Charges are metered: the running VMs are sampled every few minutes and each sample is charged at the
-      machine type's price per hour. Stopped VMs are not charged.${A ? " Additional metrics are sampled by the provider's add-on meter and charged at their own rates." : ""} Amounts in ${S.cur}.</p>
+      machine type's price per hour. Stopped VMs are not charged.${A ? " Additional metrics are sampled by the provider's add-on meter and charged at their own rates." : ""} Amounts in ${CURRENCY}.</p>
   </div>`;
 }
 ACT["csv-inv"] = async d => {
@@ -1788,7 +1782,8 @@ ACT["csv-inv"] = async d => {
   const rows = [...r.lines.map(l => ({...l, item: "vm hours"})),
                 ...(addonOk(a) ? a.lines.map(l => ({item: l.label, tenant: l.tenant, vm: l.vm, quantity: l.quantity, unit: l.unit, cost: l.cost})) : [])];
   ACT.dl({file: `${invNo(d.tenant, d.month)}.csv`, type: "text/csv",
-    text: csv(["item", "tenant", "vm", "flavor", "vm_hours", "vcpu_hours", "ram_gb_hours", "quantity", "unit", "cost"], rows)});
+    text: csv(["item", "tenant", "vm", "flavor", "vm_hours", "vcpu_hours", "ram_gb_hours", "quantity", "unit", "cost", "currency"],
+      rows.map(r => ({...r, currency: CURRENCY})))});
 };
 function addonPriceTable(defs) {
   return tcard("Additional metrics", "", table([{h: "Metric", f: m => html`<b>${m.label}</b>${m.description ? html`<div class="small muted">${m.description}</div>` : ""}`},

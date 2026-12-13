@@ -47,8 +47,12 @@ class PortalTest(unittest.TestCase):
         except urllib.error.HTTPError as e: return e.code, e.read(), e.headers
 
     def test_page_and_config(self):
-        code, body, h = self.call("/")
-        self.assertEqual(code, 200); self.assertIn(b"vdc-cluster console", body)
+        for path in ("/", "/index.html"):
+            with self.subTest(path=path):
+                code, body, headers = self.call(path)
+                self.assertEqual(code, 200)
+                self.assertIn(b"vdc-cluster console", body)
+                self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(json.loads(self.call("/config.json")[1]), {"api": "http://lab-pc:36100"})
         self.assertEqual(self.call("/nothing")[0], 404)
 
