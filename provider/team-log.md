@@ -31,3 +31,4 @@ Format: tanggal | nama | perintah | alasan
 | 2026-12-14 | Alif | `sudo ./cluster.sh stop hv104` + `rm hv104` | Skenario 3: lepas spoke dengan rapi; cluster kembali hub + hv101–hv103 |
 | 2026-12-14 | Alif | `sudo ./cluster.sh stop hv102` | Skenario 4: uji guest di spoke lain (t1@hv101, t2@hv103) tetap jalan; ping 0% loss |
 | 2026-12-14 | Alif | `sudo ./cluster.sh start hv102` | Skenario 4 selesai; cluster kembali hub + hv101–hv103 Ready |
+| 2026-12-14 | Alif | `sudo ./cluster.sh host export <scratch>/vdc-host-bundle.tar` | Cek isi bundle (`tar tf`): membawa `images/spoke.qcow2` + token + SSH key → anggota tidak perlu build. File bundle langsung dihapus, tidak di-commit |

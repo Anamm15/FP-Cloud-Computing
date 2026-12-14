@@ -219,6 +219,59 @@ menjadi hub**. Laptop ini sudah terbukti menjalankan hub + 3 spoke (lihat
 | PC lab gagal sebelum cluster jalan | `<laptop-1>` tetap host ID 1 (kondisi sekarang); `<hub>` = `<laptop-1>` |
 | PC lab gagal setelah cluster jalan | ikuti bagian 4b: salin folder `vdc-cluster` (dengan `state/` dan `images/`) dari backup ke `<laptop-1>`, `host init 1 ...`, `boot`; worker cara B menjalankan `host init <n> --wg <hub-baru>` + `net-up` |
 
+### Langkah konkret: memindahkan hub ke laptop Alif di hari H
+
+Laptop Alif sudah punya cluster latihan lengkap di `~/cloud2023/vdc-cluster` (`state/` berisi
+token + SSH key, `images/hub.qcow2` + `spoke.qcow2` sudah di-build). Jadi pindah hub **tidak perlu
+`init` dan `build`**, cukup ganti uplink ke switch lab. **Jangan jalankan `init`**: itu membuat SSH
+key baru sehingga semua image harus di-build ulang.
+
+**Kapan memutuskan pindah:** PC lab tidak punya nested KVM / `/dev/kvm`, tidak ada akses `sudo`,
+tidak ada NIC kedua untuk switch, atau langkah H1–H7 di
+[lab-session-checklist.md](lab-session-checklist.md) macet lebih dari **30 menit**. Alif memutuskan,
+diumumkan ke tim, dicatat di team log.
+
+**H-1 (sehari sebelum sesi lab)** di `<laptop-1>`:
+```bash
+cd ~/cloud2023/vdc-cluster
+sudo ./cluster.sh boot && sudo ./cluster.sh list     # hub + spoke Ready: cadangan siap
+sudo ./cluster.sh hubctl vms                          # guest uji running
+sudo ./cluster.sh shutdown                            # matikan rapi; tanda "start" tetap ada
+```
+Bawa charger dan 1 kabel LAN khusus untuk laptop ini.
+
+**Hari H, PC lab gagal sebelum ada laptop anggota yang join** (target ±15 menit):
+
+| # | Di mana | Perintah / tindakan | Cek |
+|---|---|---|---|
+| F1 | `<laptop-1>` | Colok kabel LAN laptop (port bawaan T14: `enp0s31f6`) ke switch lab; IPv4 kabel itu *Disabled*. Wi-Fi tetap untuk internet/jaringan kampus | `ip -br addr`: `enp0s31f6` tanpa IPv4 |
+| F2 | `<laptop-1>` | `sudo ./cluster.sh shutdown` (kalau cluster latihan sedang jalan) | `list`: semua `stopped` |
+| F3 | `<laptop-1>` | `sudo ./cluster.sh host init 1 enp0s31f6` | `host show`: host 1, uplink `enp0s31f6` |
+| F4 | `<laptop-1>` | `sudo ./cluster.sh boot` | `list`: hub + hv101–hv103 `Ready` |
+| F5 | `<laptop-1>` | (opsional) kurangi spoke lokal agar RAM laptop lega: kosongkan dulu guest-nya, lalu `rm hv103` | `free -h` available ≥ 4 GB |
+| F6 | `<laptop-1>` | `sudo ./cluster.sh host export vdc-host-bundle.tar` → flashdisk | bundle ±142 MB |
+| F7 | laptop anggota | langkah L1–L9 di [lab-session-checklist.md](lab-session-checklist.md) dengan bundle **dari laptop Alif** | `hubctl nodes` di `<laptop-1>`: `hv<N>NN` Ready |
+| F8 | `<laptop-1>` | `hubctl nodes`, `hubctl tenants`, uji guest di spoke anggota; catat F1–F7 di team log | — |
+
+**Hari H, PC lab gagal setelah anggota sudah join ke hub PC lab:** spoke anggota memakai token
+hub PC lab dan akan ditolak hub baru (`bad-token`). Selain F1–F6 di atas, di **tiap laptop anggota**:
+```bash
+cd ~/vdc-cluster
+sudo ./cluster.sh stop all                 # matikan spoke lama (hub lama tidak terjangkau)
+sudo ./cluster.sh rm hv<N>01               # hapus clone lama (ulangi untuk tiap spoke)
+sudo ./cluster.sh net-down
+cd ~ && mv ~/vdc-cluster ~/vdc-cluster-pclab   # simpan, jangan dicampur dengan bundle baru
+```
+lalu ulangi L4–L9 dengan bundle dari laptop Alif. Guest yang sudah dibuat di hub PC lab hilang
+dan dibuat ulang di hub baru (`hubctl vm add ... hv<m>NN`). Jika `state/` PC lab masih bisa
+disalin, pakai baris ketiga tabel di atas (salin folder `vdc-cluster` PC lab ke `<laptop-1>`)
+supaya spoke anggota tidak perlu join ulang.
+
+Catatan uji: `host init` hanya menulis ulang `host.conf` (dicek di kode `cluster.sh`, aman untuk
+cluster yang sudah ada); NIC baru dipasang ke `br-under` saat `net-up`/`boot`. F3–F4 dengan kabel ke
+switch lab dan `rm` saat hub tidak terjangkau **belum diuji**: uji di sesi lab sebelum demo. Jangan
+uji F1–F4 dengan kabel ke LAN kampus (underlay akan ikut ke jaringan kampus).
+
 Syarat agar cadangan bisa dipakai cepat:
 - Backup `state/` dari hub aktif disimpan berkala di media privat terenkripsi (bukan git).
 - `<laptop-1>` disiapkan dengan RAM cukup (hub 2 GB + spoke) dan `HandleLidSwitch=ignore`.
