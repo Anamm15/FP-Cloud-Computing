@@ -26,7 +26,14 @@ Istilah:
 | worker | `sudo ./cluster.sh host show` | uplink/handshake benar |
 | worker | `sudo ./cluster.sh mtu-check` | frame 1600 byte sampai ke hub |
 
-Spoke yang melewatkan 3 poll (±30 detik, `POLL=10`) tampil `NotReady`.
+Spoke yang melewatkan 3 poll (±30 detik, `POLL=10`) tampil `NotReady`. Diuji 2026-12-14: 22–26 detik
+setelah spoke mati (lihat `evidence/phase1/runbook-test.md`).
+
+> **Penting saat membuat/memindah guest:** hub sendiri juga menerima guest (`HUB_SCHEDULABLE=yes`).
+> Tanpa nama node, `hubctl vm add` bisa menaruh guest **di hub** (terjadi saat uji skenario 2).
+> Saat memindah guest, **sebutkan spoke tujuan**: `hubctl vm add <tenant> <guest> hv<m>NN --image ...`,
+> pilih spoke `Ready` dengan RAM bebas terbanyak dari `hubctl nodes`. Cek pilihan hub dengan
+> `hubctl vm placement <guest>`.
 
 ---
 
@@ -75,15 +82,18 @@ di tempat lain jika masih perlu). Data di disk guest itu ikut hilang.
 2. **Kosongkan spoke**: beri tahu pemilik tenant, lalu untuk tiap guest di spoke itu:
    ```bash
    sudo ./cluster.sh hubctl vm del <guest>
-   sudo ./cluster.sh hubctl vm add <tenant> <guest> [--image ...]   # opsional: buat ulang; hub memilih node lain
+   sudo ./cluster.sh hubctl vm add <tenant> <guest> hv<m>NN --image <image>   # opsional: buat ulang di spoke lain (sebut node-nya)
    ```
 3. **Hapus spoke** (dijalankan **di laptop worker itu**, karena `rm` menghapus disk lokal):
    ```bash
+   sudo ./cluster.sh stop hv<n>01            # opsional; rm juga mematikan VM yang masih jalan
    sudo ./cluster.sh rm hv<n>01              # keluar dari hub + hapus disk; ditolak jika masih ada guest
    sudo ./cluster.sh rm hv<n>02
    sudo ./cluster.sh autostart off           # kalau sebelumnya autostart on
    sudo ./cluster.sh net-down                # bongkar br-under, WireGuard, aturan iptables
    ```
+   `rm` menolak spoke yang masih punya guest (`error: hv<n>01 still runs 1 guest(s)`), jadi langkah 2
+   wajib selesai dulu. Setelah `rm`, tunnel tenant ke spoke itu (`g<VNI>-hv<n>01`) ikut hilang.
 4. **Di main PC** (khusus cara B), cabut kunci WireGuard laptop itu:
    ```bash
    sudo ./cluster.sh host remote del <n>
@@ -104,26 +114,40 @@ guest-nya lagi. Bedanya dengan `stop all`: setelah `stop all`, tidak ada yang me
 ### 3a. Gejala
 
 - `hubctl nodes`: `hv<n>NN` → `NotReady` setelah ±30 detik.
-- `hubctl vms`: guest di node itu tidak bisa diakses.
+- `hubctl vms`: guest di node itu berstatus `unknown` dan tidak bisa di-ping.
 - (cara B) `host remote list`: handshake PC *n* lebih dari ±2 menit yang lalu, atau `never`.
 - Guest di spoke lain **tidak terganggu**; hub tidak menaruh guest baru di node `NotReady`.
+  Diuji 2026-12-14: selama hv102 mati, ping ke guest di hv101 dan hv103 tetap 0% loss.
 
 ### 3b. Laptop akan kembali (sementara)
 
 1. Tunggu, atau hubungi pemiliknya. Jangan hapus apa pun dulu.
 2. Saat laptop kembali: di laptop itu `sudo ./cluster.sh boot` (otomatis jika `autostart on`).
-   Spoke bergabung lagi dengan **nama lamanya**, lalu guest-nya menyala sendiri.
+   Spoke bergabung lagi dengan **nama lamanya** (diuji: `Ready` ±5 detik setelah `start`), lalu
+   guest-nya menyala sendiri.
 3. Jika alamat `<hub>` berubah (cara B), di laptop worker:
    `sudo ./cluster.sh host init <n> --wg <hub-baru>` lalu `sudo ./cluster.sh net-up`.
 4. Cek: `hubctl nodes` Ready lagi, `host show` menampilkan handshake baru.
+5. **Bersihkan sisa guest** jika selama laptop hilang guest-nya sudah dihapus/dibuat ulang di tempat
+   lain (3c langkah 2). `vm del` pada node yang `NotReady` hanya menghapus guest dari daftar hub
+   (`warning: hv<n>NN unreachable, removing from registry`); domain dan disk lama **tetap ada** di
+   spoke itu dalam keadaan `shut off`. Hapus supaya tidak dinyalakan lagi (bentrok IP) dan tidak
+   memakan disk:
+   ```bash
+   sudo ./cluster.sh ssh hv<n>NN 'virsh list --all'
+   sudo ./cluster.sh ssh hv<n>NN 'virsh undefine <guest>; rm -f /var/lib/libvirt/images/<guest>.qcow2 /var/lib/libvirt/images/<guest>-seed.iso'
+   ```
+   Pastikan dulu `<guest>` itu sudah tidak terdaftar di node tersebut menurut `hubctl vms`.
 
 ### 3c. Laptop tidak kembali (rusak/hilang/dicuri)
 
 1. **Cabut akses dulu** (cara B): `sudo ./cluster.sh host remote del <n>`. Kunci WireGuard
    laptop itu langsung tidak berlaku, walau bundle-nya masih ada di tangan orang lain.
 2. **Hapus guest yang terjebak** di spoke itu: `hubctl vm del <guest>`; disk guest tersimpan
-   di laptop yang hilang, jadi datanya tidak bisa diselamatkan. Buat ulang guest jika perlu
-   (`hubctl vm add ...`); hub menaruhnya di node lain yang Ready.
+   di laptop yang hilang, jadi datanya tidak bisa diselamatkan. `vm del` tetap berhasil walau
+   node-nya `NotReady`. Buat ulang guest jika perlu **dengan menyebut spoke tujuan**
+   (`hubctl vm add <tenant> <guest> hv<m>NN --image ...`); tanpa nama node, hub bisa
+   menaruhnya di hub sendiri. Alamat IP dan port SSH guest biasanya didapat kembali.
 3. **Hapus spoke dari daftar hub**:
    ```bash
    sudo ./cluster.sh hubctl node del hv<n>01
@@ -151,7 +175,12 @@ cd ~/cloud2023/vdc-cluster
 sudo ./cluster.sh boot          # br-under, hub, spoke lokal, edge, cloud API (jika sebelumnya jalan)
 sudo ./cluster.sh list
 sudo ./cluster.sh hubctl nodes
+sudo ./cluster.sh hubctl vms     # guest yang tidak sengaja "shut off" -> hubctl vm start <guest>
 ```
+
+Diuji 2026-12-14: setelah `boot`, guest `t1` tetap `shut off` walau spoke-nya sudah `Ready`
+(penyebab belum pasti; dugaan: laptop sebelumnya dimatikan tanpa `shutdown`). `hubctl vm start t1`
+menyalakannya lagi. Selalu cek `hubctl vms` setelah `boot`.
 
 Agar ini otomatis: `sudo ./cluster.sh autostart on` (sekali). Sebelum mematikan laptop dengan sengaja:
 `sudo ./cluster.sh shutdown`.

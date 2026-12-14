@@ -13,3 +13,21 @@ Format: tanggal | nama | perintah | alasan
 | 2026-12-11 | Alif | `sudo ./cluster.sh hubctl vm add r1-test t1 --image alpine` | Test guest pertama tanpa nama node; scheduler bawaan menaruhnya di hub |
 | 2026-12-11 | Alif | `sudo ./cluster.sh hubctl vm del t1` | t1 ditempatkan di hub (HUB_SCHEDULABLE=yes); dibuat ulang di spoke |
 | 2026-12-11 | Alif | `sudo ./cluster.sh hubctl vm add r1-test t1 hv101 --image alpine` | Test guest di spoke hv101 (bukti tahap 4) |
+| 2026-12-14 | Alif | `sudo ./cluster.sh boot` | Nyalakan cluster latihan (hub + hv101–hv103) untuk uji runbook |
+| 2026-12-14 | Alif | `sudo ./cluster.sh stop hv102` | Uji runbook skenario 1: simulasi laptop hilang, ukur waktu sampai NotReady (26 dtk) |
+| 2026-12-14 | Alif | `sudo ./cluster.sh start hv102` | Skenario 1: laptop kembali, Ready dalam ±5 dtk |
+| 2026-12-14 | Alif | `sudo ./cluster.sh hubctl vm add r1-test t2 hv102 --image alpine` | Skenario 2: test guest di hv102 |
+| 2026-12-14 | Alif | `sudo ./cluster.sh stop hv102` | Skenario 2: matikan spoke yang memuat t2 |
+| 2026-12-14 | Alif | `sudo ./cluster.sh hubctl vm del t2` | Skenario 2: hapus guest yang terjebak di hv102 (NotReady) |
+| 2026-12-14 | Alif | `sudo ./cluster.sh hubctl vm add r1-test t2 --image alpine` | Skenario 2: buat ulang t2; hub menaruhnya di hub (temuan, runbook diperbaiki) |
+| 2026-12-14 | Alif | `sudo ./cluster.sh start hv102` | Skenario 2: laptop kembali; ternyata sisa t2 lama tertinggal di hv102 |
+| 2026-12-14 | Alif | `sudo ./cluster.sh hubctl vm del t2` + `hubctl vm add r1-test t2 hv103 --image alpine` | Skenario 2: pindahkan t2 dari hub ke spoke hv103 |
+| 2026-12-14 | Alif | `sudo ./cluster.sh ssh hv102 'virsh undefine t2; rm -f .../t2.qcow2 .../t2-seed.iso'` | Skenario 2: bersihkan sisa domain + disk t2 lama di hv102 |
+| 2026-12-14 | Alif | `sudo ./cluster.sh hubctl vm start t1` | t1 tetap shut off setelah boot; dinyalakan lagi |
+| 2026-12-14 | Alif | `sudo ./cluster.sh spoke add 1` | Skenario 3: tambah spoke hv104 |
+| 2026-12-14 | Alif | `sudo ./cluster.sh hubctl vm add r1-test t3 hv104 --image alpine` | Skenario 3: uji `rm` ditolak saat masih ada guest |
+| 2026-12-14 | Alif | `sudo ./cluster.sh rm hv104` (ditolak) | Skenario 3: terbukti ditolak, "still runs 1 guest(s)" |
+| 2026-12-14 | Alif | `sudo ./cluster.sh hubctl vm del t3` | Skenario 3: kosongkan hv104 |
+| 2026-12-14 | Alif | `sudo ./cluster.sh stop hv104` + `rm hv104` | Skenario 3: lepas spoke dengan rapi; cluster kembali hub + hv101–hv103 |
+| 2026-12-14 | Alif | `sudo ./cluster.sh stop hv102` | Skenario 4: uji guest di spoke lain (t1@hv101, t2@hv103) tetap jalan; ping 0% loss |
+| 2026-12-14 | Alif | `sudo ./cluster.sh start hv102` | Skenario 4 selesai; cluster kembali hub + hv101–hv103 Ready |
