@@ -51,6 +51,8 @@ if remote == "doas -n sh -s":
     st["setup"] = "VDC_HOST_EOF" in payload and "host-setup" in payload
     out(0, "installing docker and docker compose (apk)\nok docker 27.3.1")
 w = shlex.split(remote)
+if w[:4] == ["doas", "-n", "sh", "-ec"]:
+    out(0, "\n".join([*st.get("containers", {}), *st.get("volumes", [])]))
 assert w[:3] == ["doas", "-n", "/usr/local/bin/vdc-host"], remote
 w = w[3:]
 c = st.setdefault("containers", {})
@@ -118,6 +120,7 @@ class Kit:
     def reset(self):
         self.vms, self.keys, self.ports, self.ips, self.fips, self.jobs, self.calls = {}, {}, {}, {}, {}, {}, []
         self.job_results = {}
+        self.fail_host_delete = False
         self.spokes = ["hv101", "hv102"]
         self.next_ip = {"tenant-a": 10, "tenant-b": 10}
 
@@ -176,7 +179,7 @@ class KitHandler(BaseHTTPRequestHandler):
                 KIT.job_results[jid] = dict(node=KIT.spokes.pop(0), ip=ip,
                                             placement=dict(policy="paas-spread", mode="active", by="plugin"))
             return self.ans(202, {"job": jid, "status_url": f"/tenant/jobs/{jid}"})
-        if p.startswith("/tenant/jobs/"):
+        if p.startswith(("/tenant/jobs/", "/provider/jobs/")):
             jid = p.split("/")[-1]
             return self.ans(200, dict(id=jid, state=KIT.jobs.get(jid, "unknown"), result=KIT.job_results.get(jid)))
         if p.startswith("/tenant/vms/") or p.startswith("/provider/vms/"):
@@ -184,9 +187,10 @@ class KitHandler(BaseHTTPRequestHandler):
             if not v or (t and v["tenant"] != t):
                 return self.ans(404, {"detail": "no such VM"})
             if m == "DELETE":
-                del KIT.vms[v["name"]]
                 jid = f"vm-delete-{len(KIT.jobs)}"
-                KIT.jobs[jid] = "finished"
+                KIT.jobs[jid] = "failed" if KIT.fail_host_delete else "finished"
+                if not KIT.fail_host_delete:
+                    del KIT.vms[v["name"]]
                 return self.ans(202, {"job": jid})
             return self.ans(200, v)
         if p == "/tenant/access":
@@ -493,6 +497,37 @@ class ContainerService(unittest.TestCase):
         strict = [body["placement"]["hints"] for _, method, path, body in KIT.calls
                   if method == "POST" and path == "/tenant/vms" and "placement" in body]
         self.assertEqual(strict[-1], {"paas_spoke": "required", "avoid_1": "hv101"})
+
+    def test_16_verified_scale_down_blocks_local_data_and_waits_for_provider_job(self):
+        host = self.call("GET", "/hosts")[1][0]
+        name = host["name"]
+        state_file = os.path.join(HOSTS, host["ip"] + ".json")
+        state = host_state(host["ip"])
+        with open(state_file, "w") as f:
+            json.dump(dict(state, volumes=["tenant-data"]), f)
+        path = f"/hosts/{name}?tenant=tenant-a&verify_empty=true"
+        result = self.wait(self.call("DELETE", path, token="tok-p"), token="tok-p", ok=False)
+        self.assertIn("still has Docker containers or volumes", result["error"])
+        self.assertIn(name, KIT.vms)
+        self.assertEqual(self.call("GET", f"/hosts/{name}")[1]["status"], "ready")
+        with open(state_file, "w") as f:
+            json.dump(state, f)
+        self.wait(self.call("DELETE", path, token="tok-p"), token="tok-p")
+        self.assertNotIn(name, KIT.vms)
+        self.assertEqual(self.call("GET", f"/hosts/{name}")[0], 404)
+        self.assertTrue(any(method == "GET" and path.startswith("/provider/jobs/vm-delete-")
+                            for _, method, path, _ in KIT.calls))
+
+    def test_17_cloud_delete_failure_retains_host_for_recovery(self):
+        name = self.call("GET", "/hosts")[1][0]["name"]
+        with patch.object(KIT, "fail_host_delete", True):
+            result = self.wait(self.call("DELETE", f"/hosts/{name}", token="tok-p"),
+                               token="tok-p", ok=False)
+        self.assertEqual(result["state"], "failed")
+        self.assertIn(name, KIT.vms)
+        self.assertEqual(self.call("GET", f"/hosts/{name}")[1]["status"], "error")
+        self.wait(self.call("DELETE", f"/hosts/{name}", token="tok-p"), token="tok-p")
+        self.assertEqual(self.call("GET", f"/hosts/{name}")[0], 404)
 
 class HostHelperTest(unittest.TestCase):
     def test_exec_checks_and_forwards_argument_count(self):

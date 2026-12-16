@@ -65,6 +65,9 @@ to run through the portal proxy.
 
 ## Billing and metering
 
+For container-host scale-down, tenant onboarding, and spoke maintenance, see the
+[Phase 4 provider runbook](../../provider/runbook.md).
+
 | Usage | What the meter counts | Rate in this repository |
 | --- | --- | --- |
 | VM-hour | A VM observed running by the Cloud API meter | `lab-micro` Rp50, `lab-basic` Rp75, and `lab-standard` Rp150. Check the deployed `price_per_hour` values with `GET /provider/flavors`. |

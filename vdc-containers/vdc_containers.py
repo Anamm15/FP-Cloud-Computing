@@ -99,6 +99,8 @@ def db():
         # a job that was running when the service stopped will not finish
         _db.execute("UPDATE jobs SET state='failed', error='interrupted: the service stopped', ended=? "
                     "WHERE state IN ('queued','started')", (now(),))
+        _db.execute("UPDATE hosts SET status='error', error='host deletion interrupted; check the VM before retrying' "
+                    "WHERE status='deleting'")
         _db.commit()
     return _db
 
@@ -142,10 +144,10 @@ class Kit:
         except (urllib.error.URLError, OSError) as e:
             raise Fail(502, f"cloud API at {Conf.api} does not answer ({getattr(e, 'reason', e)})")
 
-    def wait_job(self, job_id, log, limit):
+    def wait_job(self, job_id, log, limit, side="/tenant"):
         end = time.time() + limit
         while time.time() < end:
-            j = self.call("GET", f"/tenant/jobs/{job_id}")
+            j = self.call("GET", f"{side}/jobs/{job_id}")
             if j["state"] == "finished":
                 return j
             if j["state"] in ("failed", "unknown"):
@@ -738,15 +740,29 @@ def job_delete_stack(log, kit, me, s):
     log(f"stack {s['name']} deleted")
 
 
-def job_delete_host(log, kit, me, h):
+def job_delete_host(log, kit, me, h, verify_empty=False):
     side = "/provider" if me["role"] == "provider" else "/tenant"
-    log(f"deleting VM {h['name']} (DELETE {side}/vms/{h['name']})")
-    r = kit.call("DELETE", f"{side}/vms/{h['name']}", ok404=True)
-    if r and r.get("job") and side == "/tenant":
-        kit.wait_job(r["job"], log, Conf.timeout_vm)
-    if h.get("ip"):
-        forget_host_key(h["ip"])
-    x("DELETE FROM hosts WHERE name=?", (h["name"],))
+    deletion_requested = False
+    try:
+        if verify_empty:
+            log(f"checking Docker containers and volumes on {h['name']}")
+            check = "docker container ls --all --quiet; docker volume ls --quiet"
+            command = f"{h['root'] or ''} sh -ec {shlex.quote(check)}".strip()
+            if ssh(h, command, timeout=30):
+                raise Fail(409, f"{h['name']} still has Docker containers or volumes")
+        log(f"deleting VM {h['name']} (DELETE {side}/vms/{h['name']})")
+        deletion_requested = True
+        r = kit.call("DELETE", f"{side}/vms/{h['name']}", ok404=True)
+        if r and r.get("job"):
+            log(f"waiting for cloud job {r['job']}")
+            kit.wait_job(r["job"], log, Conf.timeout_vm, side=side)
+        if h.get("ip"):
+            forget_host_key(h["ip"])
+        x("DELETE FROM hosts WHERE name=?", (h["name"],))
+    except Exception as exc:
+        status = "error" if deletion_requested else h["status"]
+        x("UPDATE hosts SET status=?, error=? WHERE name=?", (status, str(exc), h["name"]))
+        raise
 
 
 # ------------------------------------------------------------------------------- views
@@ -876,7 +892,8 @@ class Handler(BaseHTTPRequestHandler):
         if p == ["config"] and m == "GET":
             return 200, dict(host_flavor=Conf.host_flavor, host_image=Conf.host_image, max_hosts=Conf.max_hosts,
                              reserve_mb=Conf.reserve_mb, host_ports=f"{Conf.host_ports[0]}-{Conf.host_ports[1]}",
-                             expose=list(EXPOSE), catalog=Conf.catalog, host_selection=True, spoke_placement=True)
+                             expose=list(EXPOSE), catalog=Conf.catalog, host_selection=True, spoke_placement=True,
+                             verified_scale_down=True)
         # jobs
         if p[:1] == ["jobs"]:
             t = scope(me, query)
@@ -917,18 +934,21 @@ class Handler(BaseHTTPRequestHandler):
                 if m == "GET":
                     return 200, host_out(h)
                 if m == "DELETE":
+                    verify_empty = query.get("verify_empty") == "true"
                     with tenant_lock(h["tenant"]):
                         h = one_host(p[1])
-                        if not h:
+                        if not h or (t and h["tenant"] != t):
                             raise Fail(404, f"no container host {p[1]}")
                         if h["status"] == "deleting":
                             raise Fail(409, f"{h['name']} is already deleting")
+                        if verify_empty and h["status"] != "ready":
+                            raise Fail(409, f"{h['name']} must be ready for verified scale-down")
                         o = host_out(h)
                         if o["containers"] or o["stacks"]:
                             raise Fail(409, f"{h['name']} still runs {', '.join(o['containers'] + o['stacks'])}")
                         x("UPDATE hosts SET status='deleting' WHERE name=?", (h["name"],))
                     jid = new_job(dict(me, tenant=h["tenant"]), "host-delete", h["name"])
-                    run_job(jid, job_delete_host, kit, me, h)
+                    run_job(jid, job_delete_host, kit, me, h, verify_empty)
                     return 202, {"job": jid, "status_url": f"{PREFIX}/jobs/{jid}"}
         # stacks
         if p[:1] == ["stacks"]:

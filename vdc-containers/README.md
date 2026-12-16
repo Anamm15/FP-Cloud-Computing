@@ -162,6 +162,10 @@ To remove a host, first delete or move its containers and stacks, then
 refuses while anything runs on it. A host that ended in `error` (its setup failed) can be
 deleted the same way.
 
+For routine scale-down, use the [verified procedure](../provider/runbook.md#3-scale-down-an-empty-container-host).
+The `verify_empty=true` deletion option requires a ready host. It checks for any Docker
+containers or volumes before requesting VM deletion. The CaaS job waits for the Cloud API job.
+
 | To change | How |
 |---|---|
 | how many hosts a tenant may have | `--max-hosts` (all tenants); each host also counts against the tenant's VM quota |
