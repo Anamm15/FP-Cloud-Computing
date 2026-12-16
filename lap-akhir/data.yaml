@@ -1,0 +1,53 @@
+# ============================================================
+# Report metadata - edit this file to update cover and tables
+# ============================================================
+
+course-code: "CLOUD COMPUTING FINAL PROJECT"
+title: "BUILDING A FOUR-LAYER CLOUD PROVIDER AND MULTI-TENANT SAAS ON VDC-CLUSTER"
+subtitle: "Phase 9 Final Report"
+repo-url: "https://github.com/Anamm15/FP-awan-petir"
+year: "2026"
+month: "December"
+
+lecturer:
+  name: "[FILL: Lecturer Name and Title]"
+  nip: "[FILL: NIP]"
+
+members:
+  - name: "Alif"
+    nrp: "[FILL: NRP]"
+    part1: "R1 - DC Operations"
+    nist: "Resource pooling"
+    part2: "P5 - Metering for PaaS and SaaS"
+    host: "<laptop-1> (<hub>)"
+  - name: "Iqy"
+    nrp: "[FILL: NRP]"
+    part1: "R2 - Network and Access"
+    nist: "Broad network access"
+    part2: "P1 - PaaS Deploy API/CLI (Owner 1)"
+    host: "<laptop-2> (hv201)"
+  - name: "Anam"
+    nrp: "[FILL: NRP]"
+    part1: "R3 - Service Catalog"
+    nist: "On-demand self-service"
+    part2: "P3 - PaaS Router and Scaling"
+    host: "<laptop-3> (hv301)"
+  - name: "Hafizh"
+    nrp: "[FILL: NRP]"
+    part1: "R4 - Metering and Billing"
+    nist: "Measured service"
+    part2: "P2 - PaaS IaC and CI/CD (Owner 2)"
+    host: "<laptop-5> (hv501)"
+  - name: "Alvin Zanua Putra"
+    nrp: "5025231064"
+    part1: "R5 - Capacity and Placement"
+    nist: "Rapid elasticity"
+    part2: "P4 - SaaS Application (VDC Notes)"
+    host: "<laptop-4> (hv401, hv402)"
+
+institution:
+  program: "Undergraduate Study Program of Informatics"
+  department: "Department of Informatics"
+  faculty: "Faculty of Intelligent Electrical and Informatics Technology"
+  university: "Institut Teknologi Sepuluh Nopember"
+  city: "Surabaya"

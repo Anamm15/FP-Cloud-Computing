@@ -1,0 +1,7 @@
+{
+  "tinymist.lint.enabled": true,
+  "tinymist.lint.when": "onSave",
+  "tinymist.preview.refresh": "onType",
+  "tinymist.preview.cursorIndicator": true,
+  "tinymist.exportPdf": "never"
+}
