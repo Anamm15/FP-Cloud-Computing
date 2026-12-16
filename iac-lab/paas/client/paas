@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Customer CLI for the VDC PaaS. Requires Python 3 and the provider URL."""
+import argparse
+import getpass
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import build_opener, HTTPRedirectHandler, Request
+
+PROFILE = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "vdc-paas" / "session.json"
+PREFIX = "/addon/paas"
+
+
+class Error(Exception):
+    pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def origin(value):
+    value = value.strip().rstrip("/")
+    url = urlsplit(value)
+    if (url.scheme not in ("http", "https") or not url.hostname or url.path or url.query
+            or url.fragment or url.username is not None):
+        raise Error("Enter the provider origin, for example https://paas.example.edu")
+    return value
+
+
+def call(base, path, method="GET", payload=None, form=False, token=None):
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None
+    if payload is not None:
+        data = (urlencode(payload) if form else json.dumps(payload)).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded" if form else "application/json"
+    try:
+        req = Request(base + path, data=data, headers=headers, method=method)
+        with build_opener(NoRedirect()).open(req, timeout=30) as response:
+            return json.load(response)
+    except HTTPError as exc:
+        with exc:
+            try:
+                reply = json.load(exc)
+                detail = reply.get("error") or reply.get("detail")
+            except (ValueError, AttributeError):
+                detail = None
+        if exc.code in (401, 403) and token:
+            raise Error("Session refused. Run paas login again.") from None
+        raise Error(detail if isinstance(detail, str) else f"Provider returned HTTP {exc.code}") from None
+    except (URLError, TimeoutError) as exc:
+        raise Error(f"Could not reach the provider: {exc.reason if isinstance(exc, URLError) else exc}") from None
+
+
+def login(args):
+    base = origin(args.provider or input("Provider URL: "))
+    username = args.username or input("Tenant username: ").strip()
+    if args.password_stdin:
+        password = sys.stdin.readline().rstrip("\r\n")
+    elif sys.stdin.isatty():
+        password = getpass.getpass("Tenant password: ")
+    else:
+        raise Error("Run login in a terminal or use --password-stdin for CI")
+    if not username or not password:
+        raise Error("Username and password are required")
+    call(base, PREFIX + "/health")
+    token = call(base, "/auth/token", "POST", {"username": username, "password": password}, form=True)["access_token"]
+    PROFILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=PROFILE.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump({"provider": base, "token": token}, stream)
+        os.replace(temporary, PROFILE)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    print(f"Signed in as {username}.", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="paas", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    sign_in = commands.add_parser("login", help="start a provider session")
+    sign_in.add_argument("provider", nargs="?")
+    sign_in.add_argument("username", nargs="?")
+    sign_in.add_argument("--password-stdin", action="store_true")
+    commands.add_parser("logout", help="remove the local session")
+    deploy = commands.add_parser("deploy", help="deploy an image or roll out a replacement")
+    deploy.add_argument("app")
+    deploy.add_argument("image")
+    deploy.add_argument("--port", type=int)
+    scale = commands.add_parser("scale", help="change the replica count")
+    scale.add_argument("app")
+    scale.add_argument("replicas", type=int)
+    env = commands.add_parser("env", help="set one environment variable")
+    env.add_argument("app")
+    env.add_argument("assignment", metavar="KEY=VALUE")
+    for command in ("logs", "delete"):
+        commands.add_parser(command).add_argument("app")
+    commands.add_parser("list", help="show apps, URLs, and replica placement").add_argument("app", nargs="?")
+    args = parser.parse_args()
+    try:
+        if args.command == "login":
+            login(args)
+        elif args.command == "logout":
+            PROFILE.unlink(missing_ok=True)
+        else:
+            if not PROFILE.is_file():
+                raise Error("Run paas login first")
+            profile = json.loads(PROFILE.read_text())
+            base, token = origin(profile["provider"]), profile["token"]
+            job = call(base, PREFIX + "/jobs", "POST", sys.argv[1:], token=token)["id"]
+            print(f"Waiting for provider job {job}...", file=sys.stderr)
+            deadline = time.monotonic() + 7300
+            while time.monotonic() < deadline:
+                result = call(base, PREFIX + "/jobs/" + job, token=token)
+                if result["state"] == "failed":
+                    raise Error(result["error"])
+                if result["state"] == "finished":
+                    output = result.get("result")
+                    if isinstance(output, str):
+                        print(output)
+                    elif output is not None:
+                        print(json.dumps(output, indent=2))
+                    return 0
+                time.sleep(2)
+            raise Error(f"Provider job {job} is still pending")
+        return 0
+    except (Error, OSError, ValueError, KeyError, EOFError) as exc:
+        print(f"paas: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

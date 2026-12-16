@@ -4,12 +4,13 @@
 #   - a Linux PC on campus that reaches <lab-pc>:36100 and the guests' SSH ports (not the lab PC itself), or
 #   - an Ubuntu VM in the same tenant as the example (then set VDC_SSH_DIRECT=1 in the repository)
 # TOKEN: repository > Settings > Actions > Runners > New self-hosted runner (valid for one hour).
+# Set VDC_RUNNER_DIR to register a second runner on the same campus PC.
 set -euo pipefail
 
 url=${1:?usage: setup-runner.sh REPO_URL TOKEN [NAME]}
 token=${2:?usage: setup-runner.sh REPO_URL TOKEN [NAME]}
 name=${3:-vdc-$(hostname)}
-dir=$HOME/actions-runner
+dir=${VDC_RUNNER_DIR:-$HOME/actions-runner}
 venv=$HOME/vdc-ci
 
 [ "$(id -u)" != 0 ] || { echo "run as a normal user (with sudo), not as root"; exit 1; }

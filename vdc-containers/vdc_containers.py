@@ -72,7 +72,7 @@ class Fail(Exception):
 # ------------------------------------------------------------------------------- database
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS hosts (name TEXT PRIMARY KEY, tenant TEXT, ip TEXT, user TEXT, root TEXT,
-    flavor TEXT, vcpus INTEGER, mem_mb INTEGER, status TEXT, error TEXT, created TEXT);
+    flavor TEXT, vcpus INTEGER, mem_mb INTEGER, status TEXT, error TEXT, created TEXT, spoke TEXT);
 CREATE TABLE IF NOT EXISTS containers (tenant TEXT, name TEXT, host TEXT, image TEXT, command TEXT,
     cpus REAL, mem_mb INTEGER, env TEXT, ports TEXT, expose TEXT, address TEXT, floating_ip TEXT,
     status TEXT, error TEXT, created TEXT, flavor TEXT, PRIMARY KEY (tenant, name));
@@ -94,6 +94,8 @@ def db():
         _db.executescript(SCHEMA)
         if "flavor" not in {row["name"] for row in _db.execute("PRAGMA table_info(containers)")}:
             _db.execute("ALTER TABLE containers ADD COLUMN flavor TEXT")
+        if "spoke" not in {row["name"] for row in _db.execute("PRAGMA table_info(hosts)")}:
+            _db.execute("ALTER TABLE hosts ADD COLUMN spoke TEXT")
         # a job that was running when the service stopped will not finish
         _db.execute("UPDATE jobs SET state='failed', error='interrupted: the service stopped', ended=? "
                     "WHERE state IN ('queued','started')", (now(),))
@@ -329,7 +331,35 @@ def ensure_tenant_key(kit, log):
         kit.call("POST", "/tenant/keys", {"key": pub})
 
 
-def create_host(kit, me, log):
+def host_spokes(kit, hosts):
+    legacy = {h["name"]: h for h in hosts if h["status"] == "ready" and not h["spoke"]}
+    if legacy:
+        for job in kit.call("GET", "/tenant/jobs?limit=500"):
+            result = job.get("result") or {}
+            h = legacy.get(job["target"])
+            if h and job["kind"] == "vm.create" and job["state"] == "finished" and result.get("ip") == h["ip"]:
+                node = result.get("node")
+                if node and node != "hub":
+                    h["spoke"] = node
+                    del legacy[h["name"]]
+    return hosts
+
+
+def spoke_hints(hosts):
+    hints = {"paas_spoke": "required"}
+    chunks = []
+    for spoke in sorted({h["spoke"] for h in hosts if h["spoke"]}):
+        if chunks and len(chunks[-1]) + len(spoke) + 1 <= 40:
+            chunks[-1] += ":" + spoke
+        else:
+            chunks.append(spoke)
+    if len(chunks) > 3 or any(len(chunk) > 40 for chunk in chunks):
+        raise Fail(409, "Too many existing spokes to request strict placement")
+    hints.update({f"avoid_{index}": chunk for index, chunk in enumerate(chunks, 1)})
+    return hints
+
+
+def create_host(kit, me, log, spread=False):
     tenant = me["tenant"]
     hosts = q("SELECT * FROM hosts WHERE tenant=?", (tenant,))
     if len(hosts) >= Conf.max_hosts:
@@ -339,6 +369,15 @@ def create_host(kit, me, log):
     f = flavors.get(Conf.host_flavor)
     if not f:
         raise Fail(409, f"machine type {Conf.host_flavor} (--host-flavor) does not exist")
+    spec = {"flavor": Conf.host_flavor, "image": Conf.host_image}
+    if spread:
+        host_spokes(kit, hosts)
+        spec["placement"] = {"group": "paas-hosts", "hints": spoke_hints(hosts)}
+        preview = kit.call("POST", "/tenant/placement/preview", spec)
+        if preview["policy"] != "paas-spread" or preview["mode"] != "active":
+            raise Fail(409, "The tenant needs the active paas-spread scheduler policy")
+        if not preview["fits"] or preview["by"] != "plugin":
+            raise Fail(409, preview.get("reason") or "No distinct eligible spoke is available")
     ensure_tenant_key(kit, log)
     taken = {h["name"] for h in q("SELECT name FROM hosts")}
     for n in range(1, 100):
@@ -347,7 +386,7 @@ def create_host(kit, me, log):
             continue
         log(f"new container host {name}: POST /tenant/vms flavor {Conf.host_flavor}, image {Conf.host_image}")
         try:
-            acc = kit.call("POST", "/tenant/vms", {"name": name, "flavor": Conf.host_flavor, "image": Conf.host_image})
+            acc = kit.call("POST", "/tenant/vms", dict(spec, name=name))
             break
         except Fail as e:
             if e.code == 409 and "exists" in e.detail:      # the name is used by another VM
@@ -357,14 +396,24 @@ def create_host(kit, me, log):
         raise Fail(409, "no free container host name")
     h = dict(name=name, tenant=tenant, ip=None, user=None, root=None, flavor=f["name"], vcpus=f["vcpus"],
              mem_mb=f["mem_mb"], status="creating", error=None, created=now())
-    x("INSERT INTO hosts VALUES (:name,:tenant,:ip,:user,:root,:flavor,:vcpus,:mem_mb,:status,:error,:created)", h)
+    x("INSERT INTO hosts (name,tenant,ip,user,root,flavor,vcpus,mem_mb,status,error,created) "
+      "VALUES (:name,:tenant,:ip,:user,:root,:flavor,:vcpus,:mem_mb,:status,:error,:created)", h)
     try:
         log(f"waiting for job {acc['job']}")
-        kit.wait_job(acc["job"], log, Conf.timeout_vm)
+        result = kit.wait_job(acc["job"], log, Conf.timeout_vm).get("result") or {}
+        node = result.get("node")
+        spoke = node if node and node != "hub" else None
+        placement = result.get("placement") or {}
+        if spread and (not spoke or spoke in {host["spoke"] for host in hosts}
+                       or placement.get("policy") != "paas-spread"
+                       or placement.get("mode") != "active" or placement.get("by") != "plugin"):
+            raise Fail(409, "VM creation did not verify an unoccupied spoke under paas-spread. "
+                            "Inspect and remove the failed empty host before retrying.")
         vm = kit.call("GET", f"/tenant/vms/{name}")
         user = next((g["user"] for g in kit.call("GET", "/tenant/access")["guests"] if g["name"] == name), None)
         h.update(ip=vm["ip"], user=user or "alpine", status="setting-up")
-        x("UPDATE hosts SET ip=?, user=?, status=? WHERE name=?", (h["ip"], h["user"], h["status"], name))
+        x("UPDATE hosts SET ip=?, user=?, status=?, spoke=? WHERE name=?",
+          (h["ip"], h["user"], h["status"], spoke, name))
         forget_host_key(h["ip"])
         setup_host(h, log)
         return h
@@ -403,14 +452,21 @@ def setup_host(h, log):
     h["status"] = "ready"
 
 
-def job_add_host(log, kit, me):
+def job_add_host(log, kit, me, spread=False):
     with tenant_lock(me["tenant"]):
-        h = create_host(kit, me, log)
+        h = create_host(kit, me, log, spread)
     log(f"container host {h['name']} is ready ({h['mem_mb'] - Conf.reserve_mb} MB for containers)")
 
 
-def host_or_new(kit, me, mem_mb, log):
-    h = pick_host(me["tenant"], mem_mb)
+def host_or_new(kit, me, mem_mb, log, requested=None):
+    if requested:
+        h = one_host(requested)
+        if not h or h["tenant"] != me["tenant"]:
+            raise Fail(404, f"no container host {requested}")
+        if h["status"] != "ready" or free_mb(h) < mem_mb:
+            raise Fail(409, f"{requested} is not ready or lacks {mem_mb} MB free")
+    else:
+        h = pick_host(me["tenant"], mem_mb)
     if h:
         log(f"placed on {h['name']} ({free_mb(h)} MB free)")
         return h
@@ -511,7 +567,11 @@ def check_container(b):
     ports = check_ports(b.get("ports"))
     if expose != "internal" and not ports:
         raise Fail(422, f"expose {expose} needs ports")
-    return dict(name=name, image=b["image"], flavor=flavor, command=cmd, env=env, cpus=cpus, mem_mb=mem, expose=expose, ports=ports)
+    host = b.get("host")
+    if host is not None and (not isinstance(host, str) or not NAME.fullmatch(host)):
+        raise Fail(422, "host: the name of a container host in your tenant")
+    return dict(name=name, image=b["image"], flavor=flavor, command=cmd, env=env,
+                cpus=cpus, mem_mb=mem, expose=expose, ports=ports, host=host)
 
 
 def free_host_ports(host, n):
@@ -537,7 +597,7 @@ def job_create_container(log, kit, me, spec):
     address = fip = None
     try:
         with tenant_lock(tenant):
-            h = host_or_new(kit, me, spec["mem_mb"], log)
+            h = host_or_new(kit, me, spec["mem_mb"], log, spec.get("host"))
             if spec["expose"] != "floating":
                 for p, hp in zip(ports, free_host_ports(h["name"], len(ports))):
                     p["host_port"] = hp
@@ -697,7 +757,7 @@ def one_host(name):
 
 def host_out(h):
     return dict(name=h["name"], tenant=h["tenant"], ip=h["ip"], flavor=h["flavor"], vcpus=h["vcpus"], mem_mb=h["mem_mb"],
-                free_mb=max(0, free_mb(h)), status=h["status"], error=h["error"], created=h["created"],
+                free_mb=max(0, free_mb(h)), status=h["status"], error=h["error"], created=h["created"], spoke=h["spoke"],
                 containers=[c["name"] for c in q("SELECT name FROM containers WHERE host=?", (h["name"],))],
                 stacks=[s["name"] for s in q("SELECT name FROM stacks WHERE host=?", (h["name"],))])
 
@@ -816,7 +876,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == ["config"] and m == "GET":
             return 200, dict(host_flavor=Conf.host_flavor, host_image=Conf.host_image, max_hosts=Conf.max_hosts,
                              reserve_mb=Conf.reserve_mb, host_ports=f"{Conf.host_ports[0]}-{Conf.host_ports[1]}",
-                             expose=list(EXPOSE), catalog=Conf.catalog)
+                             expose=list(EXPOSE), catalog=Conf.catalog, host_selection=True, spoke_placement=True)
         # jobs
         if p[:1] == ["jobs"]:
             t = scope(me, query)
@@ -833,16 +893,22 @@ class Handler(BaseHTTPRequestHandler):
         if p[:1] == ["hosts"]:
             t = scope(me, query)
             if len(p) == 1 and m == "GET":
-                return 200, [host_out(h) for h in q("SELECT * FROM hosts" + (" WHERE tenant=?" if t else "") + " ORDER BY name",
-                                                     (t,) if t else ())]
+                rows = q("SELECT * FROM hosts" + (" WHERE tenant=?" if t else "") + " ORDER BY name",
+                         (t,) if t else ())
+                if role == "consumer" and query.get("placement") == "true":
+                    host_spokes(kit, rows)
+                return 200, [host_out(h) for h in rows]
             if len(p) == 1 and m == "POST":          # a host ahead of time, e.g. before a class
                 if role != "consumer":
                     raise Fail(403, "a tenant user adds a container host (it is a VM of the tenant)")
                 n = len(q("SELECT 1 FROM hosts WHERE tenant=? AND status!='deleting'", (t,)))
                 if n >= Conf.max_hosts:
                     raise Fail(409, f"tenant {t} has {n} container hosts, the most allowed ({Conf.max_hosts})")
+                spread = self.body().get("spread", False)
+                if type(spread) is not bool:
+                    raise Fail(422, "spread must be a boolean")
                 jid = new_job(me, "host-create", t)
-                run_job(jid, job_add_host, kit, me)
+                run_job(jid, job_add_host, kit, me, spread)
                 return 202, {"job": jid, "status_url": f"{PREFIX}/jobs/{jid}"}
             if len(p) == 2:
                 h = one_host(p[1])
@@ -851,10 +917,16 @@ class Handler(BaseHTTPRequestHandler):
                 if m == "GET":
                     return 200, host_out(h)
                 if m == "DELETE":
-                    o = host_out(h)
-                    if o["containers"] or o["stacks"]:
-                        raise Fail(409, f"{h['name']} still runs {', '.join(o['containers'] + o['stacks'])}")
-                    x("UPDATE hosts SET status='deleting' WHERE name=?", (h["name"],))
+                    with tenant_lock(h["tenant"]):
+                        h = one_host(p[1])
+                        if not h:
+                            raise Fail(404, f"no container host {p[1]}")
+                        if h["status"] == "deleting":
+                            raise Fail(409, f"{h['name']} is already deleting")
+                        o = host_out(h)
+                        if o["containers"] or o["stacks"]:
+                            raise Fail(409, f"{h['name']} still runs {', '.join(o['containers'] + o['stacks'])}")
+                        x("UPDATE hosts SET status='deleting' WHERE name=?", (h["name"],))
                     jid = new_job(dict(me, tenant=h["tenant"]), "host-delete", h["name"])
                     run_job(jid, job_delete_host, kit, me, h)
                     return 202, {"job": jid, "status_url": f"{PREFIX}/jobs/{jid}"}

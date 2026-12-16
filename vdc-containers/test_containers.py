@@ -117,6 +117,8 @@ class Kit:
 
     def reset(self):
         self.vms, self.keys, self.ports, self.ips, self.fips, self.jobs, self.calls = {}, {}, {}, {}, {}, {}, []
+        self.job_results = {}
+        self.spokes = ["hv101", "hv102"]
         self.next_ip = {"tenant-a": 10, "tenant-b": 10}
 
 
@@ -151,6 +153,8 @@ class KitHandler(BaseHTTPRequestHandler):
             return self.ans(200, dict(name=t, subnet="10.199.20.0/24" if t == "tenant-a" else "10.198.20.0/24"))
         if p == "/tenant/flavors":
             return self.ans(200, KIT.flavors)
+        if p == "/tenant/placement/preview" and m == "POST":
+            return self.ans(200, dict(policy="paas-spread", mode="active", by="plugin", fits=True))
         if p == "/tenant/keys":
             if m == "POST":
                 KIT.keys.setdefault(t, []).append(dict(id="k1", fingerprint="SHA256:x", type="ssh-ed25519",
@@ -168,9 +172,13 @@ class KitHandler(BaseHTTPRequestHandler):
                 json.dump({}, f)
             jid = f"vm-create-{len(KIT.jobs)}"
             KIT.jobs[jid] = "finished"
+            if b.get("placement"):
+                KIT.job_results[jid] = dict(node=KIT.spokes.pop(0), ip=ip,
+                                            placement=dict(policy="paas-spread", mode="active", by="plugin"))
             return self.ans(202, {"job": jid, "status_url": f"/tenant/jobs/{jid}"})
         if p.startswith("/tenant/jobs/"):
-            return self.ans(200, dict(id=p.split("/")[-1], state=KIT.jobs.get(p.split("/")[-1], "unknown")))
+            jid = p.split("/")[-1]
+            return self.ans(200, dict(id=jid, state=KIT.jobs.get(jid, "unknown"), result=KIT.job_results.get(jid)))
         if p.startswith("/tenant/vms/") or p.startswith("/provider/vms/"):
             v = KIT.vms.get(p.split("/")[-1])
             if not v or (t and v["tenant"] != t):
@@ -422,6 +430,18 @@ class ContainerService(unittest.TestCase):
         self.assertEqual(code, 409)
         self.assertIn("most allowed (2)", a["detail"])
         self.assertEqual(self.call("POST", "/hosts", token="tok-p")[0], 403)
+        pin = {"name": "pinned", "image": "nginx", "host": "ctr-tenant-b-2", "mem_mb": 128}
+        self.wait(self.call("POST", "", pin, token="tok-b"), token="tok-b")
+        self.assertEqual(self.call("GET", "/pinned", token="tok-b")[1]["host"], pin["host"])
+        self.assertEqual(self.call("DELETE", "/hosts/ctr-tenant-b-2", token="tok-b")[0], 409)
+        self.wait(self.call("DELETE", "/pinned", token="tok-b"), token="tok-b")
+        foreign = self.wait(self.call("POST", "", pin), ok=False)
+        self.assertEqual(foreign["error"], "no container host ctr-tenant-b-2")
+        self.wait(self.call("DELETE", "/pinned"))
+        excessive = self.wait(self.call("POST", "", dict(pin, mem_mb=16384), token="tok-b"),
+                              token="tok-b", ok=False)
+        self.assertIn("lacks 16384 MB free", excessive["error"])
+        self.wait(self.call("DELETE", "/pinned", token="tok-b"), token="tok-b")
         self.wait(self.call("DELETE", "/hosts/ctr-tenant-b-2", token="tok-b"), token="tok-b")
 
     def test_13_an_unreachable_host(self):
@@ -456,6 +476,23 @@ class ContainerService(unittest.TestCase):
             self.assertEqual(args[args.index("--memory") + 1], "128m")
             self.assertFalse(any("unlogged-value" in line for line in job["log"]), job)
             self.wait(self.call("DELETE", "/catalog-web"))
+
+    def test_15_strict_hosts_record_spokes_and_reject_duplicate_placement(self):
+        for host in self.call("GET", "/hosts")[1]:
+            self.wait(self.call("DELETE", f"/hosts/{host['name']}"))
+        self.wait(self.call("POST", "/hosts", {"spread": True}))
+        with patch.object(KIT, "spokes", ["hv101"]):
+            failed = self.wait(self.call("POST", "/hosts", {"spread": True}), ok=False)
+        self.assertIn("did not verify an unoccupied spoke", failed["error"])
+        hosts = self.call("GET", "/hosts")[1]
+        self.assertEqual([(h["status"], h["spoke"]) for h in hosts],
+                         [("ready", "hv101"), ("error", None)])
+        self.wait(self.call("DELETE", f"/hosts/{hosts[1]['name']}"))
+        self.wait(self.call("POST", "/hosts", {"spread": True}))
+        self.assertEqual([h["spoke"] for h in self.call("GET", "/hosts")[1]], ["hv101", "hv102"])
+        strict = [body["placement"]["hints"] for _, method, path, body in KIT.calls
+                  if method == "POST" and path == "/tenant/vms" and "placement" in body]
+        self.assertEqual(strict[-1], {"paas_spoke": "required", "avoid_1": "hv101"})
 
 class HostHelperTest(unittest.TestCase):
     def test_exec_checks_and_forwards_argument_count(self):

@@ -1,6 +1,6 @@
 # iac-lab: infrastructure as code on vdc-cluster
 
-Four examples, all through the cluster's cloud API as a normal tenant:
+Infrastructure examples that run as a normal tenant:
 
 1. **Imperative vs declarative:** three VMs (two Alpine, one CirrOS), built once with a list of
    commands and once from a file that says what should exist.
@@ -10,6 +10,8 @@ Four examples, all through the cluster's cloud API as a normal tenant:
    other; built once with bash scripts (imperative) and once with Ansible only (declarative).
 4. **CI/CD:** example 3 in a GitHub repository; a pipeline shows the plan on every pull
    request, applies on every merge, tests the website and reports drift every night.
+5. **Phase 6 PaaS** serves HTTP apps through a customer CLI, spreads replicas across spokes, and runs separate infrastructure and application pipelines.
+   [Deployment and test guide](paas/README.md).
 
 ## Before you start
 

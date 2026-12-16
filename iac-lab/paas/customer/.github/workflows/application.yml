@@ -1,0 +1,102 @@
+name: Customer application
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: customer-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: [self-hosted, vdc]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint and test
+        run: |
+          python3 -m venv "$RUNNER_TEMP/customer-test-venv"
+          "$RUNNER_TEMP/customer-test-venv/bin/python" -m pip install ruff
+          "$RUNNER_TEMP/customer-test-venv/bin/ruff" check .
+          "$RUNNER_TEMP/customer-test-venv/bin/python" -m unittest discover -v
+
+  release:
+    needs: test
+    runs-on: [self-hosted, vdc]
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PROVIDER_URL: ${{ vars.PAAS_ENDPOINT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and publish the commit image
+        id: image
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          config=$(mktemp -d "$RUNNER_TEMP/customer-docker.XXXXXX")
+          export DOCKER_CONFIG="$config"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true; rm -r -- "$config"' EXIT
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}/saas:$GITHUB_SHA"
+          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t "$image" .
+          docker push "$image"
+          echo "ref=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Roll out staging, then production
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+          VDC_USER: ${{ secrets.VDC_USER }}
+          VDC_PASS: ${{ secrets.VDC_PASS }}
+        run: |
+          cli_dir=$(mktemp -d "$RUNNER_TEMP/customer-paas.XXXXXX")
+          export XDG_CONFIG_HOME="$cli_dir/config"
+          export PATH="$cli_dir:$PATH"
+          trap 'rm -r -- "$cli_dir"' EXIT
+          curl --fail --silent --show-error --max-time 30 "${PROVIDER_URL%/}/addon/paas/client" -o "$cli_dir/paas"
+          chmod 700 "$cli_dir/paas"
+          printf '%s\n' "$VDC_PASS" | paas login "$PROVIDER_URL" "$VDC_USER" --password-stdin
+
+          smoke() {
+            local url status path
+            url=$(paas list "$1" | jq -er '.[0].url | strings | select(startswith("http://"))') || return 1
+            for path in health ""; do
+              status=$(curl --fail --silent --show-error --max-time 15 "$url/$path" -o /dev/null -w '%{http_code}') || return 1
+              [[ "$status" == 200 ]] || return 1
+            done
+          }
+
+          production() {
+            paas list saas | jq -e '
+              .[0].replicas | length == 2 and
+              all(.[]; .state == "running" and (.spoke | type == "string")) and
+              ([.[].spoke] | unique | length == 2)
+            ' >/dev/null || return 1
+            smoke saas
+          }
+
+          paas deploy saas-staging "$IMAGE" --port 8080
+          smoke saas-staging
+          previous=$(paas list saas | jq -r '
+            [.[0].replicas[]?.image] | unique
+            | if length > 1 then error("Production is on mixed revisions") else .[0] // "" end')
+          if paas deploy saas "$IMAGE" --port 8080 && paas scale saas 2 && production; then
+            exit 0
+          fi
+          if [[ -n "$previous" ]]; then
+            echo "Restoring the previous production image"
+            paas deploy saas "$previous" --port 8080
+            paas scale saas 2
+            production
+          else
+            echo "The first production release failed and has no previous image"
+          fi
+          exit 1

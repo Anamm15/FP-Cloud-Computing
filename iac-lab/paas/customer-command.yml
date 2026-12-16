@@ -1,0 +1,14 @@
+---
+- name: Reconcile a PaaS customer operation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Run the tenant-scoped PaaS operation
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/controller.py"
+          - request
+      no_log: true
+      changed_when: false

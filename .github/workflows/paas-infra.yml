@@ -1,0 +1,174 @@
+name: PaaS infrastructure
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paas-infra-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  infra:
+    # The campus runner and tenant credentials are available to trusted branches only.
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+      || github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, vdc]
+    outputs:
+      plan_artifact: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      PHASE6_DIR: iac-lab/paas
+      VDC_API: ${{ vars.VDC_API }}
+      VDC_PORTAL: ${{ vars.VDC_PORTAL }}
+      VDC_USER: ${{ secrets.VDC_USER }}
+      VDC_PASS: ${{ secrets.VDC_PASS }}
+      ANSIBLE_NOCOLOR: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/paas-venv"
+          "$RUNNER_TEMP/paas-venv/bin/python" -m pip install -r "$PHASE6_DIR/requirements.txt"
+          echo "$RUNNER_TEMP/paas-venv/bin" >> "$GITHUB_PATH"
+      - name: Check playbook syntax
+        run: ansible-playbook --syntax-check "$PHASE6_DIR/site.yml"
+      - name: Plan infrastructure and applications
+        if: github.event_name == 'pull_request'
+        run: |
+          result=0
+          {
+            echo '### vdc.py plan'
+            python iac-lab/vdc.py plan -f "$PHASE6_DIR/tenant.yaml" || result=1
+            echo
+            echo '### ansible-playbook --check --diff'
+            ansible-playbook "$PHASE6_DIR/site.yml" --check --diff || result=1
+          } > "$RUNNER_TEMP/paas-plan.raw" 2>&1
+
+          python - "$RUNNER_TEMP" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          directory = Path(sys.argv[1])
+          raw = directory / "paas-plan.raw"
+          output = raw.read_text(errors="replace")
+          for name in ("VDC_PASS", "VDC_USER", "VDC_API", "VDC_PORTAL"):
+              value = os.environ.get(name)
+              if value:
+                  output = output.replace(value, f"<{name}>")
+          (directory / "paas-plan.txt").write_text(output)
+          raw.unlink()
+          PY
+          exit "$result"
+      - name: Upload plan for the pull request
+        id: upload
+        if: "!cancelled() && github.event_name == 'pull_request'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: paas-infra-plan
+          path: ${{ runner.temp }}/paas-plan.txt
+          if-no-files-found: ignore
+          overwrite: true
+      - name: Apply infrastructure and applications
+        if: github.event_name != 'pull_request'
+        run: |
+          python iac-lab/vdc.py apply -y -f "$PHASE6_DIR/tenant.yaml"
+          ansible-playbook "$PHASE6_DIR/site.yml"
+      - name: Verify idempotence
+        if: github.event_name != 'pull_request'
+        run: |
+          python iac-lab/vdc.py plan -f "$PHASE6_DIR/tenant.yaml" | tee "$RUNNER_TEMP/vdc-plan.txt"
+          grep -Fxq 'no changes: the tenant matches the file' "$RUNNER_TEMP/vdc-plan.txt"
+          ansible-playbook "$PHASE6_DIR/site.yml" | tee "$RUNNER_TEMP/paas-idempotence.txt"
+          grep -Eq 'changed=0([[:space:]]|$)' "$RUNNER_TEMP/paas-idempotence.txt"
+          if grep -Eq 'changed=[1-9]' "$RUNNER_TEMP/paas-idempotence.txt"; then
+            exit 1
+          fi
+      - name: Test two replicas and campus access
+        if: github.event_name != 'pull_request'
+        run: |
+          python "$PHASE6_DIR/controller.py" list demo > "$RUNNER_TEMP/paas-demo.json"
+          url=$(python - "$RUNNER_TEMP/paas-demo.json" <<'PY'
+          import json
+          import sys
+          from urllib.parse import urlsplit
+
+          with open(sys.argv[1]) as report:
+              app, = json.load(report)
+          replicas = app["replicas"]
+          spokes = {replica["spoke"] for replica in replicas}
+          if len(replicas) != 2 or None in spokes or len(spokes) != 2:
+              raise SystemExit("Expected two replicas on distinct verified spokes")
+          if any(replica["state"] != "running" for replica in replicas):
+              raise SystemExit("Expected both replicas to be running")
+          url = app.get("url") or ""
+          if urlsplit(url).scheme != "http" or not urlsplit(url).hostname:
+              raise SystemExit("Expected a valid campus URL")
+          print(url)
+          PY
+          )
+          curl --fail --silent --show-error --max-time 15 "$url/" -o /dev/null
+
+  publish-plan:
+    if: >-
+      !cancelled() && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    needs: infra
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - name: Download plan
+        if: needs.infra.outputs.plan_artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: paas-infra-plan
+          path: ${{ runner.temp }}/paas-plan
+      - name: Post or update plan comment
+        uses: actions/github-script@v7
+        env:
+          PLAN_RESULT: ${{ needs.infra.result }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const marker = '<!-- paas-infra-plan -->';
+            const file = path.join(process.env.RUNNER_TEMP, 'paas-plan', 'paas-plan.txt');
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            let body = [
+              marker,
+              '### PaaS infrastructure plan',
+              `Result: **${process.env.PLAN_RESULT}** · [Workflow run](${run})`,
+              '',
+            ].join('\n');
+            if (fs.existsSync(file)) {
+              const plan = fs.readFileSync(file, 'utf8');
+              const excerpt = plan.slice(0, 9000)
+                .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+              const note = plan.length > 9000 ? '\nFull output is in the workflow artifact.' : '';
+              body += `\n<pre>${excerpt}</pre>${note}`;
+            } else {
+              body += 'The plan did not produce output. See the workflow run for details.';
+            }
+            const issue = { ...context.repo, issue_number: context.issue.number };
+            const comments = await github.paginate(github.rest.issues.listComments, issue);
+            const previous = comments.find(comment =>
+              comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith(marker));
+            if (previous) {
+              await github.rest.issues.updateComment({
+                ...context.repo, comment_id: previous.id, body,
+              });
+            } else {
+              await github.rest.issues.createComment({ ...issue, body });
+            }

@@ -128,6 +128,16 @@ therefore takes a few minutes; the job log shows each step. Hosts stay when thei
 gone, so the next container starts at once; delete an empty host with
 `DELETE /addon/containers/hosts/{name}`.
 
+Set `"host": "<container-host-name>"` on a container creation request to select a specific
+ready host in the caller's tenant. The job fails if that host is unavailable or lacks free
+memory. Omitting `host` keeps the default placement behavior.
+
+To provision a PaaS container host, send `{"spread": true}` to
+`POST /addon/containers/hosts` as a tenant. This requires the active
+`paas-spread` policy. The service verifies the chosen spoke from the Cloud API
+job result before marking the host ready. Use
+`GET /addon/containers/hosts?placement=true` to read tenant host placement.
+
 A host is a normal VM of the tenant, so the tenant's own SSH keys work on it too, and
 `docker ps` there shows the containers (labelled `vdc.managed=1`). What separates tenants is the
 VM, not Docker: each tenant's containers run only on its own hosts.

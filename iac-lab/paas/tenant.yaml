@@ -1,0 +1,4 @@
+# The CaaS provisions both container-host VMs and its own guest SSH key.
+# Declare tenant-owned SSH public keys here only if the deployment needs them.
+vms: []
+keys: []
