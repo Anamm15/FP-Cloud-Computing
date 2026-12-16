@@ -1,0 +1,11 @@
+node_modules
+.next
+coverage
+tests
+deploy
+.env
+.env.*
+*.md
+Dockerfile
+.dockerignore
+.git

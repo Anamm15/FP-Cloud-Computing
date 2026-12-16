@@ -1,0 +1,23 @@
+# dependencies
+/node_modules
+
+# Next.js build output
+/.next/
+/out/
+next-env.d.ts
+*.tsbuildinfo
+
+# local environment and secrets
+.env
+.env.*
+!.env.example
+
+# test output
+/coverage
+
+# deploy secrets and backups
+/deploy/.secrets/
+/deploy/backups/
+
+# logs
+npm-debug.log*

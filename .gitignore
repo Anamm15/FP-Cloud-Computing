@@ -3,6 +3,7 @@
 state/
 host.conf
 vdc-host-bundle*.tar
+vdc-host-pc4/
 *.tar
 
 # --- build output ---
