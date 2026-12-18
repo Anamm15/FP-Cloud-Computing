@@ -13,42 +13,25 @@ need openssl
 
 app=${1:?usage: deploy.sh APP IMAGE [REPLICAS]}
 image=${2:?usage: deploy.sh APP IMAGE [REPLICAS]}
-replicas=${3:-2}
+replicas=${3:-1}
 
-TOKEN=$(tenant_token) || die "tenant login failed"
-export TOKEN
+paas_login
 
-# Shared secrets: every replica (and staging/production) must agree on them.
-mkdir -p "$SECRETS_DIR" && chmod 700 "$SECRETS_DIR"
+# Keep session and metering credentials stable across releases.
+umask 077
+mkdir -p "$SECRETS_DIR"
 for name in session-secret metrics-token; do
     if [[ ! -s $SECRETS_DIR/$name ]]; then
         openssl rand -hex 32 >"$SECRETS_DIR/$name"
-        chmod 600 "$SECRETS_DIR/$name"
     fi
 done
-db_url=$(database_url)
-
-printf '%s\n' "$VDC_PASS" | paas login "$VDC_PORTAL" "$VDC_USER" --password-stdin
+env_file=$(mktemp "$SECRETS_DIR/deploy-env.XXXXXX")
+trap 'rm -f "$env_file"' EXIT
+jq -n --rawfile session "$SECRETS_DIR/session-secret" --rawfile metrics "$SECRETS_DIR/metrics-token" \
+    '{SESSION_SECRET: ($session | rtrimstr("\n")), METRICS_TOKEN: ($metrics | rtrimstr("\n"))}' >"$env_file"
 
 echo "== deploy $app $image"
-paas deploy "$app" "$image" --port 8080
-
-# Each `paas env` rolls the replicas, and the values persist across later deploys.
-# `paas list` does not show env values, so a local fingerprint skips unchanged ones.
-set_env() {   # KEY VALUE
-    local stamp="$SECRETS_DIR/applied-$app-$1" digest
-    digest=$(printf '%s' "$2" | sha256sum | cut -d' ' -f1)
-    if [[ $(cat "$stamp" 2>/dev/null) != "$digest" ]]; then
-        paas env "$app" "$1=$2"
-        printf '%s\n' "$digest" >"$stamp"
-    fi
-}
-set_env DATABASE_URL "$db_url"
-set_env SESSION_SECRET "$(cat "$SECRETS_DIR/session-secret")"
-set_env METRICS_TOKEN "$(cat "$SECRETS_DIR/metrics-token")"
-
-echo "== scale $app to $replicas"
-paas scale "$app" "$replicas"
+paas deploy "$app" "$image" --port 8080 --replicas "$replicas" --storage "$PAAS_STORAGE" --env-file "$env_file"
 
 url=$(paas list "$app" | jq -er '.[0].url | strings | select(startswith("http://"))')
 echo "== smoke test $url"
@@ -57,5 +40,5 @@ for path in health ""; do
     printf '  /%-7s %s\n' "$path" "$status"
     [[ $status == 200 ]] || die "smoke test failed on /$path"
 done
-paas list "$app" | jq '.[0] | {app, url, replicas: [.replicas[] | {name, spoke, state, image}]}'
+paas list "$app" | jq '.[0] | {app, url, replicas: [.replicas[] | {name, spoke, physical_host_id, state, image}]}'
 echo "Deployed $app at $url"

@@ -204,56 +204,82 @@ chmod 755 "$HOME/.local/bin/paas"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### Langkah 2 — Buat container PostgreSQL via CaaS
+### Langkah 2 — Buat storage PostgreSQL via PaaS CLI
 
 ```bash
-# Membuat container notes-db (postgres:16-alpine, expose internal) dan menyimpan password di deploy/.secrets/
-./deploy/setup-database.sh
+# Wrapper untuk login tenant dan menjalankan paas storage create notes.
+bash deploy/setup-database.sh
 ```
 
-### Langkah 3 — Deploy awal via PaaS CLI
+### Langkah 3 — Deploy manual untuk penerimaan fase 7 poin 1
 
 ```bash
-# Deploy staging (1 replika) dan production (2 replika lintas spoke)
-./deploy/deploy.sh saas-staging ghcr.io/<owner>/<repo>/saas:<commit-sha> 1
-./deploy/deploy.sh saas         ghcr.io/<owner>/<repo>/saas:<commit-sha> 2
+# Deploy router + satu replika dan hubungkan dengan storage notes
+bash deploy/deploy.sh saas ghcr.io/<owner>/<repo>/saas:<commit-sha>
+
+# Verifikasi lewat URL aplikasi dengan dua akun baru
+python3 tests/check_isolation.py "$(paas list saas | jq -er '.[0].url')"
 ```
 
-> Secret hasil generate pertama disimpan di `deploy/.secrets/` (git-ignored). Simpan salinannya jika akan deploy dari mesin lain agar `SESSION_SECRET` dan `DATABASE_URL` tetap sama.
+PaaS mengisi `DATABASE_URL` dari storage internal. Skrip menyimpan secret sesi dan metering di `deploy/.secrets/` (git-ignored). Simpan salinannya untuk deploy dari mesin lain. Untuk memilih storage lain, set `PAAS_STORAGE` sebelum menjalankan kedua skrip. Perubahan koneksi storage membatalkan cookie sesi yang lama.
 
-### Langkah 4 — Aktifkan Pipeline CI/CD
+### Pipeline CI/CD fase 7 poin 2
 
-Salin [ci/notes-saas.yml](ci/notes-saas.yml) ke `.github/workflows/notes-saas.yml` di root repo, lalu set di GitHub Repository Settings:
-- **Actions Variable**: `PAAS_ENDPOINT` = `http://<lab-pc>:8080`
-- **Actions Secrets**: `VDC_USER`, `VDC_PASS` (akun khusus pipeline)
+[Workflow Notes SaaS](../.github/workflows/notes-saas.yml) berjalan pada setiap push ke `main`. Pull request ke `main` menjalankan verifikasi kode sebelum merge. Setelah pipeline diaktifkan, rilis produksi dan rollback berjalan melalui workflow ini.
 
-Setelah aktif, setiap push ke `main` pada folder `application/` akan otomatis menjalankan:
-`lint → typecheck → unit test → build & push GHCR → deploy saas-staging + smoke test → rolling deploy saas (2 replika) → rollback otomatis jika gagal`.
+1. **Test.** Job memasang dependensi dari lockfile, lalu menjalankan lint, type check, dan unit test. Jika salah satunya gagal, job publish terhenti.
+2. **Publish.** Runner kampus membangun folder `application/` menggunakan Dockerfile standalone dan mendorong `ghcr.io/<owner>/<repo>/saas:<commit-sha>`. Rerun memakai tag yang sudah terbit. Akun registry memakai `GITHUB_TOKEN` dengan hak `packages: write` pada job ini.
+3. **Staging.** Pipeline login ke PaaS sebagai akun tenant, deploy ke `saas-staging`, lalu memeriksa bahwa revisi baru `running` dan `/health` serta halaman `/login` merespons HTTP 200.
+4. **Produksi.** Setelah staging lulus, pipeline merekam image aktif dan deploy image SHA yang sama ke `saas` lewat rolling update PaaS. Smoke test juga memeriksa URL tetap, image tiap replika, dan `physical_host_id` berbeda jika replikanya lebih dari satu.
+5. **Rollback.** Jika rollout atau smoke test produksi gagal, pipeline menerapkan kembali image sebelumnya dan mengulangi verifikasi. Run tetap berstatus gagal supaya rilis bermasalah terlihat. Pada rilis perdana, log melaporkan jika belum ada revisi untuk dipulihkan.
+
+#### Setup sekali di GitHub dan host provider
+
+- Pasang self-hosted runner GitHub Actions Linux berlabel `vdc` pada PC kampus di luar cluster. Runner memerlukan Docker yang dapat diakses akun runner, Python 3, Bash, curl, jq, dan akses ke GitHub, GHCR, portal, serta URL aplikasi kampus. Untuk runner yang juga menjalankan workflow IaC, pasang tool dan collection Ansible sesuai playbook infrastruktur.
+- Pastikan Cloud API, CaaS, portal dan PaaS aktif dengan kode terbaru. Produksi dengan dua replika memerlukan spoke `Ready` pada dua host fisik. Aktifkan akses internet tenant agar container host dapat menarik image.
+- Buat GitHub Environments `notes-staging` dan `notes-production`, batasi deployment keduanya ke `main`, dan isi tabel berikut di setiap environment. Gunakan akun consumer khusus pipeline. Kedua environment dapat menunjuk tenant yang sama jika kuotanya mencukupi.
+
+  | Jenis | Nama | Isi |
+  | --- | --- | --- |
+  | Variable | `PAAS_ENDPOINT` | Origin portal yang dapat dijangkau runner, misalnya `http://lab-pc:8080`. Bisa diatur di tingkat repo jika sama. |
+  | Secret | `VDC_USER`, `VDC_PASS` | Kredensial consumer tenant tujuan. |
+  | Secret | `SESSION_SECRET` | Secret stabil minimal 32 karakter. Gunakan `openssl rand -hex 32` saat membuatnya. |
+  | Secret | `METRICS_TOKEN` | Token stabil untuk meter SaaS, juga dapat dibuat dengan `openssl rand -hex 32`. |
+
+- Untuk membatasi rilis produksi ke pipeline, gunakan tenant produksi terpisah dan simpan kredensial deploy-nya di environment `notes-production`. PaaS tetap memberi akses deploy pada akun consumer lain yang memiliki akses ke tenant yang sama.
+- Pastikan package GHCR dapat di-pull container host tanpa login. Bila package baru masih privat, push pertama membuat package, lalu job berhenti pada pemeriksaan pull. Ubah visibility package ke publik bila diizinkan untuk image demo, lalu rerun job. [Dokumentasi GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+- Deploy pertama dapat berjalan dari tenant kosong. Pipeline membuat storage `notes-stage` dan `notes` serta memasang secret aplikasi melalui file sementara. CaaS menyimpan kredensial PostgreSQL dan PaaS menyuntikkan `DATABASE_URL`. Rilis selanjutnya memakai binding, env, dan jumlah replika yang sedang aktif. Jika mengaktifkan pipeline pada deploy manual, pastikan staging sudah memakai storage sendiri dan salin secret yang sudah aktif ke GitHub. Perubahan GitHub Secrets pada aplikasi yang sudah aktif memerlukan rotasi env terencana.
+
+#### Bukti pengujian CI/CD
+
+- Push perubahan kecil VDC Notes yang lulus tes ke `main`. Simpan URL run yang menunjukkan keempat job berhasil. Periksa `paas list saas` dengan akun tenant dan cocokkan tag image aktif dengan SHA commit.
+- Untuk bukti tes gagal, gunakan PR dengan assertion yang sengaja salah, atau gunakan repo uji untuk membuktikan bahwa push ke `main` berhenti di job `test`. Simpan log kegagalan dan cek bahwa image aktif tetap pada SHA sebelumnya.
+- Uji rollback di tenant uji yang sudah punya rilis sehat. Buat revisi yang gagal pada smoke test produksi, misalnya gangguan terkontrol pada respons `/health` produksi di lingkungan uji. Pastikan run gagal dengan log pemulihan, dan `paas list saas` serta `/health` menunjukkan image lama kembali sehat.
 
 ---
 
 ## 7. Backup & Recovery Saat Spoke Hilang
 
-Replika Next.js bersifat *stateless* (router PaaS otomatis meneruskan trafik ke spoke yang masih hidup, lalu `paas scale saas 2` mengganti replika yang hilang). Yang *stateful* adalah container `notes-db`:
+Replika Next.js bersifat *stateless*. Data disimpan oleh container `paasdb-notes` pada host yang menjalankannya:
 
 ```bash
 # Ambil backup database berkala (mis. lewat cron) ke deploy/backups/
-./deploy/backup.sh
+bash deploy/backup.sh
 ```
 
-Jika spoke yang menjalankan `notes-db` hilang:
-1. Hapus container `notes-db` yang mati lewat portal CaaS.
+Jika spoke yang menjalankan `paasdb-notes` hilang:
+1. Hapus container `paasdb-notes` yang mati lewat portal CaaS.
 2. Buat ulang database, pulihkan backup terbaru, lalu arahkan ulang `DATABASE_URL`:
 
 ```bash
-# 1. Buat ulang container notes-db di spoke yang masih aktif
-./deploy/setup-database.sh
+# 1. Buat ulang storage notes di spoke yang masih aktif
+bash deploy/setup-database.sh
 
 # 2. Restore file backup terbaru
-./deploy/restore.sh deploy/backups/notes-<timestamp>.sql.gz
+bash deploy/restore.sh deploy/backups/notes-<timestamp>.sql.gz
 
-# 3. Update env DATABASE_URL ke alamat container DB yang baru
-./deploy/deploy.sh saas <image-saat-ini> 2
+# 3. Jalankan ulang job produksi dari workflow Notes SaaS untuk SHA aktif.
+# PaaS membaca kembali binding storage dan memperbarui alamat DATABASE_URL.
 ```
 
 ---

@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
 export async function GET(request: Request) {
   const expected = process.env.METRICS_TOKEN;
   if (!expected) return error("Not found.", 404);
-  const given = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+  const given = request.headers.get("authorization")?.match(/^Bearer ([^\s]+)$/i)?.[1] ?? "";
   if (!safeEqual(given, expected)) return error("Unauthorized.", 401);
 
   const since = new URL(request.url).searchParams.get("since") ?? undefined;

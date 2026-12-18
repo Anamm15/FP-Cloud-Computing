@@ -17,8 +17,8 @@ describe("per-customer usage (P5 metering)", () => {
     await recordRequest(db, b.id);
 
     expect(await usageReport(db)).toEqual([
-      { customer: "a@customer-a.test", notes: 2, storage_bytes: 9, api_requests: 2 },
-      { customer: "b@customer-b.test", notes: 0, storage_bytes: 0, api_requests: 1 },
+      { customer_id: a.id, customer: "a@customer-a.test", notes: 2, storage_bytes: 9, api_requests: 2 },
+      { customer_id: b.id, customer: "b@customer-b.test", notes: 0, storage_bytes: 0, api_requests: 1 },
     ]);
   });
 });

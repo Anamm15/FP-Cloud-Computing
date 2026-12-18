@@ -16,6 +16,7 @@ It is separate from the kit and changes nothing in it: it uses the API's endpoin
 | `vdc_meter.py` | meters additional billing metrics through the API, at your own prices |
 | `metrics.json` | the metrics `vdc_meter.py` measures and their prices |
 | `examples/accounts.py` | a custom metric from the API: user accounts per tenant |
+| `examples/paas_saas.py` | command metrics for PaaS applications and VDC Notes customers |
 | `examples/traffic.sh` | a custom metric from the cluster's command line: network traffic per VM |
 | `test_meter.py` | tests for `vdc_meter.py` and the console's `/addon/` calls: `python3 test_meter.py` |
 
@@ -54,6 +55,75 @@ students use, e.g. `--public-api http://<lab-pc>:36100`, so their consoles open.
 
 To keep it running, start it from a systemd unit, `tmux`, or `nohup python3 portal.py ... &`.
 
+## Uji metering PaaS dan SaaS
+
+Definisi di [metrics.json](metrics.json) memakai harga awal Rp0 untuk metrik fase 7. Ubah `price` pada konfigurasi yang dipakai provider jika tarif sudah ditetapkan.
+
+| Metrik | Sumber dan satuan laporan |
+|---|---|
+| `paas-app-hours` | Satu aplikasi aktif jika router dan minimal satu replika terdeteksi berjalan. Satu sampel 5 menit menyumbang 5/60 app-hour, berapa pun jumlah replikanya. |
+| `paas-requests` | Selisih penghitung HTTP pada router publik, termasuk respons error dan panggilan yang mencapai rute publik seperti endpoint metrik SaaS. Probe di listener privat dikurangi. |
+| `saas-customer-requests` | Selisih aktivitas catatan yang terautentikasi per ID pelanggan, dari halaman `/notes` dan API catatan. |
+| `saas-customer-notes` | Jumlah catatan per pelanggan pada saat sampling, dilaporkan sebagai note-hour. |
+| `saas-customer-storage` | Byte UTF-8 pada judul dan isi catatan per pelanggan pada saat sampling, dilaporkan sebagai byte-hour. |
+
+Counter pertama untuk setiap resource membentuk baseline. Setelah itu meter menyimpan selisih dan baseline baru dalam satu transaksi. Router yang restart atau diganti membentuk baseline baru. Request yang belum disampel sebelum restart tidak dapat dipulihkan dari penghitung router. `--check` menampilkan nilai dan kuantitas yang akan dicatat tanpa menggeser baseline. Kolom `vm` pada JSON laporan memuat kunci resource, misalnya `paas:saas` atau `saas:saas/customer:1`.
+
+### Siapkan sumber metrik
+
+1. Jalankan CaaS dan PaaS versi terbaru. Deploy atau deploy ulang [VDC Notes](../application/README.md#6-tutorial-deploy-ke-cloud-sendiri-vdc-paas) dari image terbaru agar router mendapat konfigurasi penghitung dan endpoint SaaS mengembalikan ID pelanggan. Pastikan aplikasi dapat diakses dari host meter.
+2. Dari root repo di host provider, siapkan akun Cloud API provider untuk meter. Set `VDC_CONTAINERS` jika add-on CaaS memakai alamat selain `http://127.0.0.1:8091`. URL Cloud API diambil dari konfigurasi meter.
+3. Simpan konfigurasi sumber SaaS sebagai JSON pada host meter. URL adalah URL publik aplikasi tanpa path. Gunakan file secret `METRICS_TOKEN` yang sama dengan aplikasi, misalnya `application/deploy/.secrets/metrics-token` jika skrip deploy dijalankan pada host tersebut. Path relatif `token_file` dihitung dari direktori file konfigurasi ini. Tambahkan satu entri untuk tiap aplikasi SaaS yang akan dimeter.
+
+```json
+[
+  {
+    "tenant": "tenant-paas",
+    "app": "saas",
+    "url": "http://lab-pc:47000",
+    "token_file": "/path/ke/application/deploy/.secrets/metrics-token"
+  }
+]
+```
+
+```bash
+export VDC_SAAS_METER_CONFIG=/path/ke/saas-meter.json
+export VDC_METER_USER=meter
+read -rsp 'Password provider meter: ' VDC_METER_PASSWORD; printf '\n'
+export VDC_METER_PASSWORD
+
+tenant=tenant-paas
+test_dir=$(mktemp -d)
+meter_cfg="$test_dir/metrics.json"
+jq --arg db "$test_dir/meter.db" '
+  .db = $db
+  | .interval_minutes = 1
+  | .metrics |= map(select(.name | startswith("paas-") or startswith("saas-")))
+' vdc-portal/metrics.json > "$meter_cfg"
+
+python3 vdc-portal/vdc_meter.py -c "$meter_cfg" --check --tenant "$tenant"
+```
+
+### Catat baseline, buat aktivitas, dan baca laporan
+
+1. Daftarkan dua pelanggan uji di UI SaaS. Untuk verifikasi jumlah request yang terkontrol, login melalui API atau simpan cookie dari signup menggunakan `curl -c` ke dua cookie jar terpisah. Jalankan baseline setelah kedua akun ada.
+
+   ```bash
+   python3 vdc-portal/vdc_meter.py -c "$meter_cfg" --once
+   ```
+
+2. Buat beberapa catatan pada satu akun dan jumlah berbeda pada akun lain. Sebagai uji presisi, gunakan cookie jar masing-masing untuk mengirim empat dan dua request ke API catatan. `POST /api/notes` dengan JSON `{"title":"Uji","body":"metering"}` membuat catatan, sedangkan `GET /api/notes` membaca daftar. Tutup tab UI selama pengujian presisi agar request halaman tambahan tidak tercampur.
+3. Setelah sekitar satu menit, ambil sampel kedua. Pada jendela tanpa trafik lain, aktivitas API tadi menghasilkan tambahan 4 dan 2 pada dua kunci pelanggan. Penghitung PaaS mencakup kedua akun dan request HTTP lain yang mencapai URL publik. `--check` menunjukkan snapshot catatan dan byte mentah, sedangkan laporan menunjukkan pemakaiannya dikalikan interval.
+
+   ```bash
+   python3 vdc-portal/vdc_meter.py -c "$meter_cfg" --check --tenant "$tenant"
+   python3 vdc-portal/vdc_meter.py -c "$meter_cfg" --once
+   python3 vdc-portal/vdc_meter.py -c "$meter_cfg" --report --tenant "$tenant" \
+     | jq '.lines[] | {metric, resource: .vm, quantity, unit, cost}'
+   ```
+
+   Dua sampel satu menit dengan aplikasi aktif menghasilkan sekitar 0,0333 app-hour. Ulangi dengan dua replika untuk memastikan kontribusi setiap sampel tetap 1/60 app-hour. Tanpa aktivitas catatan baru, sampel berikutnya menambah nol request SaaS. Untuk penggunaan rutin, jalankan meter dengan konfigurasi provider tanpa `--once` agar interval sampling tetap konsisten.
+
 ## Service catalog
 
 When the portal runs from this repository, it reads `../services/catalog/{quotas,flavors,images}.json`.
@@ -64,6 +134,12 @@ The instance form offers catalog machine types and images that are registered in
 It uses live specifications and prices, checks remaining tenant quota, and pairs images with
 machine types that meet their RAM and disk requirements. Use the catalog's `apply.sh` to
 register missing entries. A standalone portal without the catalog uses the API's full inventory.
+
+Consumers can compare VM types, VM images, container sizes, container images, quota plans,
+and configured metered rates under **Billing → Pricing**. The pricing page shows every
+catalog VM type and image, with an availability column for registration in the Cloud API.
+Registered types show the live rate. Container sizes show the per-hour service rate when
+the container vCPU meter is configured. Container host VMs appear separately as VM charges.
 
 ## Pages
 

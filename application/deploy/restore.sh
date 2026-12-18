@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Restores a backup into the (new) database container, e.g. after the spoke that hosted
 # the old one was lost:
-#   1. ./deploy/setup-database.sh        (recreate notes-db on a surviving spoke)
+#   1. ./deploy/setup-database.sh        (recreate paasdb-notes on a surviving spoke)
 #   2. ./deploy/restore.sh deploy/backups/notes-<timestamp>.sql.gz
 #   3. ./deploy/deploy.sh saas <current image>   (points DATABASE_URL at the new container)
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"

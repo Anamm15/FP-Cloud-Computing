@@ -135,6 +135,34 @@ python3 vdc-portal/vdc_meter.py
 
 Biarkan satu proses meter aktif. Cek **Billing → Reports** dan **Invoices** untuk tenant dan rentang waktu UTC yang sama. Sampel bawaan diambil setiap lima menit. Gunakan skenario billing smoke test untuk mencocokkan tagihan VM, container, dan tunnel serta ekspor CSV `IDR`. [Metering dan billing smoke test](services/catalog/README.md#billing-and-metering)
 
+### 4.2 Akses web publik dengan Cloudflare Quick Tunnel
+
+Gunakan Quick Tunnel untuk mendemokan satu layanan HTTP dari VM tenant ke perangkat di luar jaringan kampus. Cloud API menjalankan `cloudflared` pada laptop hub dan meneruskan permintaan dari URL HTTPS sementara ke IP privat guest. Gunakan halaman uji tanpa data sensitif karena siapa pun yang memperoleh URL dapat membukanya. [Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+
+1. **Siapkan provider.** Pastikan `CLOUD_TUNNELS=yes` di `vdc-cluster/cluster.conf`. Pada laptop hub, cek `sudo ./cluster.sh cloud status` dari `vdc-cluster/`. Jika `cloudflared` belum terpasang, jalankan `sudo ./cluster.sh cloud install` lalu `sudo ./cluster.sh cloud restart`. Beri tenant uji minimal satu slot tunnel. Profil **Developer** menyediakan satu slot dan **Project** menyediakan dua.
+2. **Jalankan halaman uji.** Di portal consumer, daftarkan kunci SSH sebelum membuat VM `demo-tunnel` dengan flavor `lab-basic` dan image `debian-12`. Setelah VM `running`, masuk dengan perintah SSH dari halaman **Connect**. Jalankan ini **di dalam VM** dan biarkan proses aktif selama pengujian.
+
+   ```bash
+   mkdir -p ~/tunnel-demo
+   printf 'VDC Phase 4 tunnel OK\n' > ~/tunnel-demo/index.html
+   python3 -m http.server 8080 --bind 0.0.0.0 --directory ~/tunnel-demo
+   ```
+
+3. **Buka tunnel.** Di portal consumer, pilih **Tunnels → Publish a port**, pilih `demo-tunnel`, protokol `http`, port `8080`, dan durasi `1` jam. Sebagai cara lain, dari root repo pada laptop hub gunakan token consumer dari `POST /auth/token` dan jalankan perintah berikut.
+
+   ```bash
+   export VDC_API=http://127.0.0.1:36100
+   read -rsp 'Token consumer: ' TOKEN
+   printf '\n'
+   export TOKEN
+   ./services/catalog/tunnel.sh open demo-tunnel 8080 1
+   ```
+
+4. **Uji dan cek meter.** Salin nilai `url` dari hasil pembukaan tunnel. Buka URL di perangkat yang memakai data seluler. Halaman harus menampilkan `VDC Phase 4 tunnel OK`. Di portal provider, buka **Tunnels** dan cek VM, port, serta waktu kedaluwarsa. Biarkan tunnel terbuka hingga meter Fase 4.1 mengambil sampel berikutnya, lalu cari metrik `tunnels` untuk VM itu pada **Billing → Reports**.
+5. **Tutup tunnel.** Gunakan tombol **Close tunnel** di portal, atau jalankan `./services/catalog/tunnel.sh list` untuk menemukan `id` lalu `./services/catalog/tunnel.sh close ID`. Pastikan ID hilang dari daftar dan URL publik berhenti menyajikan halaman. Setelah itu hentikan proses HTTP di VM dengan `Ctrl+C` dan jalankan `unset TOKEN` pada terminal laptop hub.
+
+Jika URL belum merespons, periksa `curl -fsS http://IP_PRIVAT_VM:8080/` dari laptop hub untuk memastikan halaman dapat dijangkau. Jika origin merespons tetapi tunnel gagal, cek log di `vdc-cluster/state/cloud/tunnels/`. Cloudflared memerlukan akses keluar ke Cloudflare pada UDP `7844` untuk QUIC atau TCP `7844` untuk HTTP/2. Jika jaringan hanya mengizinkan TCP pada port tersebut, atur `CLOUD_TUNNEL_PROTOCOL=http2` lalu restart Cloud API. [Panduan firewall Cloudflare](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-with-firewall/)
+
 ### 4.3–4.4 Scale-down dan pemulihan spoke
 
 1. Gunakan [runbook provider](provider/runbook.md) untuk menambah spoke dan onboarding tenant. Verifikasi status `Ready`, kapasitas, dan akses layanan dari akun tenant.
@@ -166,18 +194,17 @@ Untuk CI/CD IaaS, gunakan [templat workflow infra](iac-lab/ex4-cicd/infra.yml) d
 
 ### Siapkan provider
 
-Demo dua replika memerlukan dua spoke VM `Ready`, masing-masing dengan kapasitas untuk satu `lab-standard`. Tetap gunakan kedua laptop dari Fase 1. Tambahkan satu spoke VM lokal dari `vdc-cluster/` pada laptop hub bila RAM mencukupi. Pada instalasi baru hasilnya `hv101` di laptop hub dan `hv201` di laptop Spoke 1. VM `hub` tetap menjalankan control plane.
+Demo dua replika memerlukan dua laptop atau PC, masing-masing menjalankan spoke VM `Ready` dengan kapasitas untuk satu `lab-standard`. Tetap gunakan kedua laptop dari Fase 1. Tambahkan satu spoke VM lokal dari `vdc-cluster/` pada laptop hub bila RAM mencukupi. Pada instalasi baru hasilnya `hv101` di laptop hub dan `hv201` di laptop Spoke 1. VM `hub` tetap menjalankan control plane.
 
-Siapkan tenant PaaS kosong dengan kuota minimal 4 GiB RAM, 4 vCPU, 40 GB disk, dua slot VM, dan port kampus yang tersedia. Dari root repo pada laptop hub, jalankan berikut. Ganti `tenant-paas` dengan tenant yang sudah dibuat di portal.
+Siapkan tenant PaaS kosong dengan kuota minimal 4 GiB RAM, 4 vCPU, 40 GB disk, dua slot VM, dan port kampus yang tersedia. Jalankan perintah berikut dari root repo pada laptop hub. Jika spoke lokal sudah ada, cukup cek daftar node.
 
 ```bash
 cd vdc-cluster
 sudo ./cluster.sh spoke add 1
 sudo ./cluster.sh hubctl nodes
-sudo ./cluster.sh sched install ../iac-lab/paas/paas-spread.sh
-sudo ./cluster.sh sched mode active
-sudo ./cluster.sh hubctl tenant set tenant-paas policy paas-spread
 ```
+
+PaaS otomatis menempatkan replika satu aplikasi pada perangkat dengan `HOST_ID` berbeda. Sebagai contoh, `hv101` dan `hv102` berbagi host fisik 1, sedangkan `hv201` berada di host fisik 2. Scale-up gagal jika perangkat lain yang `Ready` tidak punya kapasitas. Untuk cluster yang sudah terpasang, jalankan `sudo ./cluster.sh update hub` dan mulai ulang CaaS dan PaaS dengan kode terbaru.
 
 Jalankan API PaaS dari root repo pada terminal terpisah. Ganti `https://paas.example.edu` dengan URL portal yang dapat dijangkau consumer. API PaaS memakai Cloud API pada `36100` dan Container API pada `8091`.
 
@@ -207,13 +234,13 @@ url=$(paas list demo | jq -er '.[0].url | strings | select(startswith("http://")
 curl -fsS -o /dev/null -w '%{http_code}\n' "$url/"
 ```
 
-Verifikasi HTTP `200` dari satu URL, kedua replika `running`, dan kolom `spoke` berisi dua nama berbeda. Gunakan tenant terpisah untuk pengujian CLI dan masing-masing pipeline. Jika kapasitas hanya cukup untuk satu demo, jalankan pengujian bergantian. Setelah mencatat hasil, hapus aplikasi uji dengan `paas delete demo` dan bebaskan container host kosong sesuai prosedur Fase 4 sebelum lanjut ke tenant berikutnya. [Uji penerimaan PaaS](iac-lab/paas/README.md#customer-acceptance-test)
+Verifikasi HTTP `200` dari satu URL, kedua replika `running`, dan kedua replika memiliki `physical_host_id` berbeda di keluaran `paas list demo`. Gunakan tenant terpisah untuk pengujian CLI dan masing-masing pipeline. Jika kapasitas hanya cukup untuk satu demo, jalankan pengujian bergantian. Setelah mencatat hasil, hapus aplikasi uji dengan `paas delete demo` dan bebaskan container host kosong sesuai prosedur Fase 4 sebelum lanjut ke tenant berikutnya. [Uji penerimaan PaaS](iac-lab/paas/README.md#customer-acceptance-test)
 
 ### Verifikasi dua pipeline
 
 | Pipeline | Konfigurasi | Hasil yang dicek |
 | --- | --- | --- |
-| [Infrastruktur provider](.github/workflows/paas-infra.yml) | Runner `vdc`, variabel `VDC_API` dan `VDC_PORTAL`, secret `VDC_USER` dan `VDC_PASS` untuk tenant infrastruktur | PR dari repo yang sama menampilkan plan. Merge ke `main` menjalankan apply dan cek `changed=0` pada apply kedua. URL kampus menjawab dan replika tersebar pada dua spoke. |
+| [Infrastruktur provider](.github/workflows/paas-infra.yml) | Runner `vdc`, variabel `VDC_API` dan `VDC_PORTAL`, secret `VDC_USER` dan `VDC_PASS` untuk tenant infrastruktur | PR dari repo yang sama menampilkan plan. Merge ke `main` menjalankan apply dan cek `changed=0` pada apply kedua. URL kampus menjawab dan replika tersebar pada dua host fisik. |
 | [Aplikasi customer](iac-lab/paas/customer/.github/workflows/application.yml) | Repo aplikasi terpisah, runner `vdc`, variabel `PAAS_ENDPOINT`, secret `VDC_USER` dan `VDC_PASS` untuk tenant customer, serta image GHCR yang dapat di-pull oleh container host | Push ke `main` menjalankan lint, unit test, publikasi image bertag commit, lalu deploy staging dan produksi. `/` dan `/health` harus merespons. Bila rollout produksi gagal dan ada rilis sebelumnya, workflow mengembalikan image sebelumnya. |
 
-Catat hasil HTTP dari klien kampus, dua nama spoke, plan pull request, dan rekap apply kedua sebagai bukti verifikasi. [Instalasi PaaS dan setup runner](iac-lab/paas/README.md)
+Catat hasil HTTP dari klien kampus, dua `physical_host_id`, plan pull request, dan rekap apply kedua sebagai bukti verifikasi. [Instalasi PaaS dan setup runner](iac-lab/paas/README.md)

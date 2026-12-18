@@ -14,6 +14,7 @@ library only. portal.py reads the same database to show the charges in the web c
 """
 import argparse
 import json
+import math
 import os
 import shlex
 import sqlite3
@@ -25,6 +26,7 @@ import urllib.parse
 import urllib.request
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CURRENCY = "IDR"
@@ -75,8 +77,10 @@ def load_config(path):
         src = m.get("source")
         if src not in SOURCES:
             raise SystemExit(f"vdc-meter: metric {n}: source must be one of {', '.join(SOURCES)}")
-        if m["kind"] not in ("gauge", "amount"):
-            raise SystemExit(f"vdc-meter: metric {n}: kind is gauge (value over time) or amount (used since last round)")
+        if m["kind"] not in ("gauge", "amount", "counter"):
+            raise SystemExit(f"vdc-meter: metric {n}: kind must be gauge, amount or counter")
+        if m["kind"] == "counter" and src != "command":
+            raise SystemExit(f"vdc-meter: metric {n}: counter requires source command")
         if m["per"] not in ("hour", "month"):
             raise SystemExit(f"vdc-meter: metric {n}: per is hour or month")
         if src == "vm" and m.get("value", "count") not in VM_VALUES:
@@ -165,7 +169,7 @@ def vm_selected(v, when):
 
 
 def measure(m, snap, api, cfg, log=print):
-    """[(tenant, vm, value)] for one metric now; vm is "-" for a tenant-wide value"""
+    """Measurements for one metric; counter commands also return an epoch."""
     src, out = m["source"], []
     if src == "vm":
         val = m.get("value", "count")
@@ -196,19 +200,33 @@ def measure(m, snap, api, cfg, log=print):
             raise RuntimeError(f"command exited {r.returncode}: {r.stderr.strip()[:300]}")
         if r.stderr.strip():
             log(f"{iso(utcnow())} metric {m['name']}: {r.stderr.strip()[:300]}")
-        for line in r.stdout.splitlines():                   # TENANT VM VALUE per line
+        seen = set()
+        for line in r.stdout.splitlines():
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             p = line.split()
+            if m["kind"] == "counter":
+                if len(p) not in (3, 4) or not p[2].isascii() or not p[2].isdecimal():
+                    raise RuntimeError("counter command must print TENANT RESOURCE NONNEGATIVE_INTEGER [EPOCH]")
+                value = int(p[2])
+                key = tuple(p[:2])
+                if value > 2**63 - 1 or key in seen:
+                    raise RuntimeError("counter command printed an out-of-range or duplicate counter")
+                seen.add(key)
+                out.append((*key, value, p[3] if len(p) == 4 else ""))
+                continue
             if len(p) != 3:
                 raise RuntimeError(f"command printed {line!r}; expected: TENANT VM VALUE")
-            out.append((p[0], p[1], float(p[2])))
+            value = float(p[2])
+            if not math.isfinite(value):
+                raise RuntimeError("command value must be finite")
+            out.append((p[0], p[1], value))
     return out
 
 
 def charge(m, value, minutes):
     """(quantity in the metric's unit, cost) for one value over one round"""
-    if m["kind"] == "amount":                                # e.g. GB transferred since the last round
+    if m["kind"] in ("amount", "counter"):
         q = value
     else:                                                    # a level held for `minutes`
         q = value * minutes / 60 / (HOURS_PER_MONTH if m["per"] == "month" else 1)
@@ -225,6 +243,10 @@ create table if not exists sample (
   value real not null, quantity real not null, price real not null, cost real not null);
 create index if not exists sample_round on sample (round_id);
 create index if not exists sample_tenant on sample (tenant);
+create table if not exists counter_state (
+  metric text not null, tenant text not null, vm text not null,
+  total integer not null, epoch text not null, observed_ns integer not null,
+  primary key (metric, tenant, vm));
 """
 
 
@@ -235,28 +257,69 @@ def connect(path):
     return c
 
 
+def counter_delta(db, key, total, epoch, observed_ns, save):
+    previous = db.execute(
+        "select total, epoch, observed_ns from counter_state where metric=? and tenant=? and vm=?", key,
+    ).fetchone() if db else None
+    if previous and observed_ns <= previous[2]:
+        return 0
+    if previous and epoch and epoch == previous[1] and total < previous[0]:
+        return 0  # an explicit epoch identifies the same counter; keep its high-water mark
+    if save:
+        db.execute(
+            "insert or replace into counter_state (metric, tenant, vm, total, epoch, observed_ns) "
+            "values (?, ?, ?, ?, ?, ?)", (*key, total, epoch, observed_ns),
+        )
+    if not previous or epoch != previous[1] or total < previous[0]:
+        return 0
+    return total - previous[0]
+
+
+def priced_rows(measurements, minutes, db, save):
+    rows = []
+    for m, observed_ns, vals in measurements:
+        for tenant, vm, value, *epoch in vals:
+            if m["kind"] == "counter":
+                value = counter_delta(db, (m["name"], tenant, vm), value, epoch[0], observed_ns, save)
+            q, cost = charge(m, value, minutes)
+            rows.append((m["name"], m["label"], m["unit"], m["kind"], tenant, vm, value, q, m["price"], cost))
+    return rows
+
+
 def sample_once(cfg, api, save=True, log=print):
     minutes = float(cfg["interval_minutes"])
     snap = snapshot(api)
-    rows = []
+    measurements = []
     for m in cfg.get("metrics", []):
         if not m.get("enabled", True):
             continue
+        observed_ns = time.time_ns()
         try:
             vals = measure(m, snap, api, cfg, log=log)
         except Exception as e:                               # one bad metric does not stop the others
             log(f"{iso(utcnow())} metric {m['name']}: {e}")
             continue
-        for tenant, vm, value in vals:
-            q, cost = charge(m, value, minutes)
-            rows.append((m["name"], m["label"], m["unit"], m["kind"], tenant, vm, value, q, m["price"], cost))
+        measurements.append((m, observed_ns, vals))
     if save:
         c = connect(cfg["db"])
-        with c:
-            rid = c.execute("insert into round (ts, minutes) values (?, ?)", (iso(utcnow()), minutes)).lastrowid
-            c.executemany("insert into sample values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [(rid,) + r for r in rows])
+        try:
+            with c:
+                # Advance counter baselines and save the billed deltas in the same transaction.
+                c.execute("begin immediate")
+                rows = priced_rows(measurements, minutes, c, save=True)
+                rid = c.execute("insert into round (ts, minutes) values (?, ?)", (iso(utcnow()), minutes)).lastrowid
+                c.executemany("insert into sample values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [(rid,) + r for r in rows])
+            return rows
+        finally:
+            c.close()
+    if not os.path.exists(cfg["db"]):
+        return priced_rows(measurements, minutes, None, save=False)
+    c = sqlite3.connect(Path(cfg["db"]).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        has_counters = c.execute("select 1 from sqlite_master where name='counter_state' and type='table'").fetchone()
+        return priced_rows(measurements, minutes, c if has_counters else None, save=False)
+    finally:
         c.close()
-    return rows
 
 
 # ------------------------------------------------------------------------------------ reporting

@@ -1,4 +1,5 @@
 import { SignJWT, jwtVerify } from "jose";
+import { createHmac } from "node:crypto";
 import { cookies } from "next/headers";
 
 export const SESSION_COOKIE = "notes_session";
@@ -13,6 +14,12 @@ function secretKey(): Uint8Array {
   const secret = process.env.SESSION_SECRET;
   if (!secret || secret.length < 32) {
     throw new Error("SESSION_SECRET must be set to at least 32 characters");
+  }
+  if (process.env.PAAS_STORAGE) {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (!databaseUrl) throw new Error("DATABASE_URL is required by the storage binding");
+    // Customer IDs belong to one database. Prevent cookies surviving a rebind to another database.
+    return createHmac("sha256", secret).update("vdc-notes-storage:").update(databaseUrl).digest();
   }
   return new TextEncoder().encode(secret);
 }

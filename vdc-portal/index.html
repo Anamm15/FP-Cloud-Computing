@@ -1787,15 +1787,52 @@ ACT["csv-inv"] = async d => {
 };
 function addonPriceTable(defs) {
   return tcard("Additional metrics", "", table([{h: "Metric", f: m => html`<b>${m.label}</b>${m.description ? html`<div class="small muted">${m.description}</div>` : ""}`},
-    {h: "Charged", f: m => m.kind === "amount" ? "per unit used" : m.source === "vm" ? (m.when === "always" ? "while the VM exists" : m.when === "stopped" ? "while the VM is stopped" : "while the VM runs")
+    {h: "Charged", f: m => ["amount", "counter"].includes(m.kind) ? "per unit used" : m.source === "vm" ? (m.when === "always" ? "while the VM exists" : m.when === "stopped" ? "while the VM is stopped" : "while the VM runs")
       : m.source === "tenant" ? "per tenant" : m.source === "tunnels" ? "while the tunnel is open" : "as measured"},
     {h: "Price", cls: "right", f: m => `${rate(m.price)} / ${m.unit}`}], defs.metrics, {empty: "No additional metrics."}));
 }
+function pricingCatalogRows(entries, live) {
+  const loaded = Array.isArray(live);
+  if (!entries) return loaded ? live.map(item => ({...item, availability: "Available"})) : [];
+  const byName = new Map(loaded ? live.map(item => [item.name, item]) : []);
+  return entries.map(entry => ({
+    ...entry, ...byName.get(entry.name),
+    availability: !loaded ? "Unknown" : byName.has(entry.name) ? "Available" : "Not registered",
+  }));
+}
 async function pricingPage() {
-  const [available, defs, catalog] = await Promise.all([flavors(true), addonDefs(), isCons() ? serviceCatalog() : null]);
-  const fl = catalogChoices(catalog?.flavors, available);
-  return html`${pageHead("Pricing", "", "Billing")}${note("The price list of this cloud, set by the provider. VM hours: you pay per running hour; stopped VMs cost nothing.")}
-    ${tcard("Machine types", "", table(flavorCols(false), fl))}${defs ? addonPriceTable(defs) : ""}`;
+  const [availableFlavors, availableImages, defs, catalogResult] = await Promise.all([
+    soft(flavors(true)), soft(api(P.images())), addonDefs(), soft(serviceCatalog()),
+  ]);
+  const catalog = failed(catalogResult) ? null : catalogResult;
+  const flavorsForPricing = pricingCatalogRows(catalog?.flavors, availableFlavors);
+  const images = pricingCatalogRows(catalog?.images, availableImages);
+  const availability = {h: "Availability", f: item => item.availability};
+  const containerRate = defs?.metrics.find(metric => metric.name === "container-vcpu" && metric.unit === "vCPU-hour");
+  return html`${pageHead("Pricing", "", "Billing")}
+    ${note("VM compute is billed per running hour. Rates for registered machine types reflect the Cloud API. Unregistered types show their catalog rates.")}
+    ${failed(catalogResult) ? note("The service catalog could not be loaded.", "warn") : ""}
+    ${failed(availableFlavors) || failed(availableImages) ? note("Some VM availability could not be verified.", "warn") : ""}
+    ${tcard("VM machine types", "", table([...flavorCols(false), availability], flavorsForPricing, {empty: "No VM machine types available."}))}
+    ${tcard("VM images", "", table([
+      {h: "Image", f: i => html`<b>${i.name}</b>`}, {h: "Type", f: i => i.type},
+      {h: "Login user", f: i => i.user}, {h: "Min. RAM", f: i => mem(i.mem_mb ?? i.mem)},
+      {h: "Disk", f: i => i.disk}, availability,
+    ], images, {empty: "No VM images available."}))}
+    ${catalog?.container_flavors ? tcard("Container sizes", "", table([
+      {h: "Name", f: f => html`<b>${f.name}</b>`},
+      {h: "vCPUs", cls: "right", f: f => num(f.cpus)}, {h: "RAM", cls: "right", f: f => mem(f.mem_mb)},
+      ...(containerRate ? [{h: "Price / hour", cls: "right", f: f => rate(f.cpus * containerRate.price)}] : []),
+    ], catalog.container_flavors)) : ""}
+    ${catalog?.container_images ? tcard("Container images", "", table([
+      {h: "Image", f: i => html`<b>${i.image}</b>`}, {h: "Category", f: i => i.category},
+      {h: "Recommended size", f: i => i.recommended_flavor},
+    ], catalog.container_images)) : ""}
+    ${catalog?.quotas ? tcard("Quota plans", "", table([
+      {h: "Plan", f: plan => html`<b>${cap(plan.name)}</b>`},
+      ...QUOTA_FIELDS.flat().map(([key, label]) => ({h: label, cls: "right", f: plan => plan.limits[key] ?? "—"})),
+    ], Object.entries(catalog.quotas).map(([name, limits]) => ({name, limits})))) : ""}
+    ${defs ? addonPriceTable(defs) : ""}`;
 }
 
 /* ================================================================= add-on services and the edge */

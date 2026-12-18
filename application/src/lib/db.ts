@@ -11,6 +11,22 @@ export class ConfigError extends Error {}
 let pool: Pool | undefined;
 let schemaReady: Promise<void> | undefined;
 
+async function initializeSchema(pool: Pool): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    // Serialize first boot when multiple replicas attach to a fresh storage object.
+    await client.query("SELECT pg_advisory_xact_lock(623074189)");
+    await client.query(SCHEMA_SQL);
+    await client.query("COMMIT");
+  } catch (error) {
+    // Discard the connection so PostgreSQL rolls back any unfinished transaction.
+    client.release(true);
+    throw error;
+  }
+  client.release();
+}
+
 function createPool(): Pool {
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString) throw new ConfigError("DATABASE_URL is not set");
@@ -29,13 +45,10 @@ function createPool(): Pool {
 /** Shared database handle. Creates the pool and applies the schema once per process. */
 export async function getDb(): Promise<Db> {
   pool ??= createPool();
-  schemaReady ??= pool
-    .query(SCHEMA_SQL)
-    .then(() => undefined)
-    .catch((err) => {
-      schemaReady = undefined; // retry on the next request
-      throw err;
-    });
+  schemaReady ??= initializeSchema(pool).catch((err) => {
+    schemaReady = undefined; // retry on the next request
+    throw err;
+  });
   await schemaReady;
   return pool as unknown as Db;
 }

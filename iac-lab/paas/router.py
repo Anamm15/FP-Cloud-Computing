@@ -15,11 +15,13 @@ def endpoint(replica):
 
 def render(replicas):
     backends = [(replica["name"], endpoint(replica)) for replica in replicas]
-    revision = hashlib.sha256(repr(backends).encode()).hexdigest()
     lines = [
+        "log_format paas_control '.';",
         "server {",
         "    listen 127.0.0.1:8081;",
-        f'    return 200 "{revision}";',
+        "    access_log /dev/shm/paas-control.log paas_control;",
+        "    location = /requests { stub_status; }",
+        '    location / { return 200 "@revision@"; }',
         "}",
     ]
     if backends:
@@ -41,7 +43,9 @@ def render(replicas):
     else:
         lines += ["        return 503;"]
     lines += ["    }", "}"]
-    return "\n".join(lines), revision
+    config = "\n".join(lines)
+    revision = hashlib.sha256(config.encode()).hexdigest()
+    return config.replace("@revision@", revision), revision
 
 
 def active_names(config):
@@ -58,6 +62,7 @@ if [ ! -e /etc/nginx/conf.d/.paas-initialized ]; then
     printf '%s\n' "$2" >"$1"
     touch /etc/nginx/conf.d/.paas-initialized
 fi
+rm -f /dev/shm/paas-control.log
 exec nginx -g 'daemon off;'
 '''
 
@@ -79,6 +84,23 @@ fi
 
 # The config file and running workers may differ after an interrupted reload.
 STATUS = ["wget", "-q", "-T", "2", "-O", "-", "http://127.0.0.1:8081/"]
+REQUESTS = [
+    "sh", "-ec",
+    # Detect a router restart even if its new counter has already overtaken the old one.
+    'cat /proc/sys/kernel/random/boot_id; awk \'{print $22}\' /proc/1/stat; '
+    'wget -q -T 2 -O - http://127.0.0.1:8081/requests',
+]
+
+
+def request_counter(output):
+    lines = output.splitlines()
+    if len(lines) == 6 and lines[3].split() == ["server", "accepts", "handled", "requests"]:
+        counts = lines[4].split()
+        if len(counts) == 3 and all(count.isdecimal() for count in counts):
+            return (lines[0], lines[1]), int(counts[2])
+    raise ValueError("router request counter unavailable; redeploy with the updated PaaS controller")
+
+
 DRAINED = [
     "sh", "-ec",
     """ps -o args | awk '/^[[:space:]]*nginx: worker process is shutting down/ { busy=1 } END { exit busy }'""",

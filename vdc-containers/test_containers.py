@@ -79,6 +79,9 @@ if w[0] == "stop":
 if w[0] == "logs":
     out(0, "2026-11-19T05:00:00Z %%s says hello" %% w[1])
 if w[0] == "exec":
+    if w[2:4] == ["sh", "-ec"] and "/paas-control.log" in w[-1]:
+        out(0, "9e736b76-fe07-4d19-ab21-240197051649\n42\nActive connections: 1\n"
+               "server accepts handled requests\n1 1 16\nReading: 0 Writing: 1 Waiting: 0\n4")
     out(0 if w[2] != "false" else 1, " ".join(w[2:]))
 if w[0] == "ps":
     out(0, "\n".join("%%s\t%%s\tUp" %% (n, v["state"]) for n, v in c.items()))
@@ -121,7 +124,7 @@ class Kit:
         self.vms, self.keys, self.ports, self.ips, self.fips, self.jobs, self.calls = {}, {}, {}, {}, {}, {}, []
         self.job_results = {}
         self.fail_host_delete = False
-        self.spokes = ["hv101", "hv102"]
+        self.spokes = ["hv101", "hv201"]
         self.next_ip = {"tenant-a": 10, "tenant-b": 10}
 
 
@@ -157,7 +160,7 @@ class KitHandler(BaseHTTPRequestHandler):
         if p == "/tenant/flavors":
             return self.ans(200, KIT.flavors)
         if p == "/tenant/placement/preview" and m == "POST":
-            return self.ans(200, dict(policy="paas-spread", mode="active", by="plugin", fits=True))
+            return self.ans(200, dict(by="physical-spread", fits=True))
         if p == "/tenant/keys":
             if m == "POST":
                 KIT.keys.setdefault(t, []).append(dict(id="k1", fingerprint="SHA256:x", type="ssh-ed25519",
@@ -177,7 +180,7 @@ class KitHandler(BaseHTTPRequestHandler):
             KIT.jobs[jid] = "finished"
             if b.get("placement"):
                 KIT.job_results[jid] = dict(node=KIT.spokes.pop(0), ip=ip,
-                                            placement=dict(policy="paas-spread", mode="active", by="plugin"))
+                                            placement=dict(by="physical-spread"))
             return self.ans(202, {"job": jid, "status_url": f"/tenant/jobs/{jid}"})
         if p.startswith(("/tenant/jobs/", "/provider/jobs/")):
             jid = p.split("/")[-1]
@@ -376,6 +379,19 @@ class ContainerService(unittest.TestCase):
         self.assertEqual(self.call("POST", "/web/start")[1]["status"], "running")
         self.assertEqual(self.call("GET", "/web?state=true")[1]["state"], "running")
 
+    def test_08_router_meter_is_scoped_and_keeps_provider_exec_disabled(self):
+        name = "paas-notes-router"
+        self.wait(self.call("POST", "", {"name": name, "image": "nginx:alpine", "mem_mb": 32,
+                                         "expose": "ports", "ports": [80]}))
+        path = f"/{name}/paas-requests?tenant=tenant-a"
+        code, result = self.call("GET", path, token="tok-p")
+        self.assertEqual((code, result["requests"]), (200, 12))
+        self.assertTrue(result["epoch"].endswith("/42"))
+        self.assertEqual(self.call("GET", path, token="tok-b")[0], 404)
+        self.assertEqual(self.call("GET", "/web/paas-requests", token="tok-p")[0], 404)
+        self.assertEqual(self.call("POST", f"/{name}/exec", {"command": ["id"]}, token="tok-p")[0], 403)
+        self.wait(self.call("DELETE", f"/{name}"))
+
     def test_09_tenants_and_roles(self):
         self.assertEqual(self.call("GET", "", token="tok-b")[1], [])
         self.assertEqual(self.call("GET", "/web", token="tok-b")[0], 404)
@@ -481,22 +497,22 @@ class ContainerService(unittest.TestCase):
             self.assertFalse(any("unlogged-value" in line for line in job["log"]), job)
             self.wait(self.call("DELETE", "/catalog-web"))
 
-    def test_15_strict_hosts_record_spokes_and_reject_duplicate_placement(self):
+    def test_15_strict_hosts_reject_two_spokes_on_one_physical_host(self):
         for host in self.call("GET", "/hosts")[1]:
             self.wait(self.call("DELETE", f"/hosts/{host['name']}"))
         self.wait(self.call("POST", "/hosts", {"spread": True}))
-        with patch.object(KIT, "spokes", ["hv101"]):
+        with patch.object(KIT, "spokes", ["hv102"]):
             failed = self.wait(self.call("POST", "/hosts", {"spread": True}), ok=False)
-        self.assertIn("did not verify an unoccupied spoke", failed["error"])
+        self.assertIn("did not verify an unused physical host", failed["error"])
         hosts = self.call("GET", "/hosts")[1]
         self.assertEqual([(h["status"], h["spoke"]) for h in hosts],
                          [("ready", "hv101"), ("error", None)])
         self.wait(self.call("DELETE", f"/hosts/{hosts[1]['name']}"))
         self.wait(self.call("POST", "/hosts", {"spread": True}))
-        self.assertEqual([h["spoke"] for h in self.call("GET", "/hosts")[1]], ["hv101", "hv102"])
+        self.assertEqual([h["spoke"] for h in self.call("GET", "/hosts")[1]], ["hv101", "hv201"])
         strict = [body["placement"]["hints"] for _, method, path, body in KIT.calls
                   if method == "POST" and path == "/tenant/vms" and "placement" in body]
-        self.assertEqual(strict[-1], {"paas_spoke": "required", "avoid_1": "hv101"})
+        self.assertEqual(strict[-1], {"paas_physical": "required", "avoid_1": "1"})
 
     def test_16_verified_scale_down_blocks_local_data_and_waits_for_provider_job(self):
         host = self.call("GET", "/hosts")[1][0]

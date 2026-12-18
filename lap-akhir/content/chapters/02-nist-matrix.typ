@@ -22,7 +22,7 @@
     [VDC Notes is reachable from any campus browser, mobile client, or `curl` on its PaaS campus URL. \ Evidence: #fill[evidence/phase7/...]],
     [*Resource pooling*],
     [Five laptops pool RAM and vCPUs as KVM spoke nodes managed by `<hub>`, isolated per tenant via Geneve VNIs. \ Evidence: #fill[evidence/phase1/...]],
-    [PaaS spreads app replicas across pooled container hosts on distinct spokes via `paas-spread`. \ Evidence: #fill[evidence/phase6/...]],
+    [PaaS spreads app replicas across pooled container hosts on distinct physical hosts. \ Evidence: #fill[evidence/phase6/...]],
     [Stateless Next.js replicas share pooled compute and a PostgreSQL container while isolating rows by `user_id`. \ Evidence: #fill[evidence/phase7/...]],
     [*Rapid elasticity*],
     [Managed via `spread` scheduler, `--max-hosts 2` cap, spoke add/rm, and verified empty-host deletion (`scale-down.sh`). \ Evidence: #fill[evidence/phase4/...]],

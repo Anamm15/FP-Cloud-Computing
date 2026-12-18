@@ -2,7 +2,7 @@
 
 = Elasticity
 
-*Scaling Rule:* Our PaaS autoscaler polls request rate (RPS) at each application's Nginx router every #fill[N s]. It scales replicas up when RPS exceeds #fill[X req/s] (spreading across distinct spokes via `paas-spread`) and scales down when RPS stays below #fill[Y req/s] for #fill[cooldown s]. When a container host becomes empty, `services/catalog/scale-down.sh` verifies zero Docker containers/volumes and deletes the idle `lab-standard` VM.
+*Scaling Rule:* Our PaaS autoscaler polls request rate (RPS) at each application's Nginx router every #fill[N s]. It scales replicas up when RPS exceeds #fill[X req/s] (spreading across distinct physical hosts) and scales down when RPS stays below #fill[Y req/s] for #fill[cooldown s]. When a container host becomes empty, `services/catalog/scale-down.sh` verifies zero Docker containers/volumes and deletes the idle `lab-standard` VM.
 
 #figure(
   kind: image,

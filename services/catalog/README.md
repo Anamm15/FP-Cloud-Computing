@@ -128,7 +128,8 @@ and host port return the Nginx welcome page from the tenant network or the lab P
 ### Billing smoke test
 
 Use a fresh Developer or Project test tenant `tenant-b` on a test cluster. Run a `lab-basic` VM
-named `b1` with a harmless test HTTP page and open one public HTTP tunnel to it. Run one container
+named `b1` with a harmless test HTTP page and open one public HTTP tunnel to it using the
+[Phase 4 tunnel guide](../../README.md#42-akses-web-publik-dengan-cloudflare-quick-tunnel). Run one container
 named `web` with flavor `ctr-basic` on its automatically created `lab-standard` host. Make sure the
 VMs and container are running and the tunnel is open. Keep the same resources active for six
 five-minute samples of each meter within the same UTC month.

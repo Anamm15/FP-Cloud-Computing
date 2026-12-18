@@ -1142,12 +1142,54 @@ sched_input() {   # TENANT NAME MEM CPUS DISK_MB IMAGE POLICY GROUP "HINTS" -> p
     }' "$POWER" "$GROUPS_F" "$VMS" "$TMPD/sched.nodes"
 }
 
+# PaaS opts in for each container-host VM. Check both the supplied list (which
+# includes older CaaS VMs) and existing tenant group bookings under the hub lock.
+physical_spread() {
+  sched_input "$@" | awk '
+    {
+      for (k in f) delete f[k]
+      for (i = 2; i <= NF; i++) {
+        split($i, kv, "=")
+        f[kv[1]] = kv[2]
+      }
+    }
+    $1 == "REQUEST" {
+      cpus = f["vcpus"]
+      count = split(f["hint_avoid_1"] ":" f["hint_avoid_2"] ":" f["hint_avoid_3"], ids, ":")
+      for (i = 1; i <= count; i++) occupied[ids[i]] = 1
+    }
+    $1 == "NODE" && f["name"] != "hub" && f["safe"] == 1 {
+      id = f["host"]
+      if (f["name"] !~ /^hv[1-9][0-9][0-9]+$/ || f["name"] ~ /00$/) next
+      if (id + 0 < 1 || id + 0 > 254 || id in occupied || f["host_group_guests"] > 0) next
+      if (f["cpus"] != "-" && f["booked_vcpus"] + cpus > f["cpus"] * 4) next
+      free = f["mem_total"] - f["reserve"] - f["booked_mem"]
+      if (!best || free > best_free) { best = f["name"]; best_free = free }
+    }
+    END { if (best) print best }
+  '
+}
+
+requires_physical_spread() {
+  case " $1 " in *" hint_paas_physical=required "*) return 0 ;; *) return 1 ;; esac
+}
+
 # sched_decide TENANT NAME MEM CPUS DISK_MB IMAGE POLICY GROUP "HINTS"
 # -> writes the decision to $TMPD/sched.out ("vdc-sched" lines + POLICY/MODE/BUILTIN/PLACE),
 #    prints the node to use (nothing: no node), returns 1 when the policy says NONE in active mode
 sched_decide() {
   out=$TMPD/sched.out
   : >"$out"
+  if requires_physical_spread "$9"; then
+    node=$(physical_spread "$@")
+    if [ -n "$node" ]; then
+      echo "PLACE $node physical-spread" >>"$out"
+      echo "$node"
+      return 0
+    fi
+    printf '%s\n' 'NONE no Ready spoke with capacity on an unused physical host' 'PLACE - none' >>"$out"
+    return 1
+  fi
   policy=$7 plugin="" pchoice="" pnone="" pfail=""
   builtin=$(builtin_pick "$3")
   echo "POLICY $policy" >>"$out"; echo "MODE $SCHED_MODE" >>"$out"; echo "BUILTIN ${builtin:--}" >>"$out"
@@ -1192,7 +1234,7 @@ sched_record() {   # GUEST TENANT MEM -> scheduler.log line + $PLACEMENT/<guest>
   mkdir -p "$PLACEMENT"; chmod 700 "$PLACEMENT"
   { echo "GUEST $1 tenant=$2 mem=$3 time=$(date '+%F %T')"; cat "$out"; } >"$PLACEMENT/$1"
   p=$(sed -n 's/^PLACE //p' "$out")
-  echo "$(date '+%F %T') $1 tenant=$2 mem=$3 policy=$(sed -n 's/^POLICY //p' "$out") mode=$SCHED_MODE" \
+  echo "$(date '+%F %T') $1 tenant=$2 mem=$3 policy=$(sed -n 's/^POLICY //p' "$out") mode=$(sed -n 's/^MODE //p' "$out")" \
     "place=${p% *} by=${p#* } plugin=$(awk '$1 == "CHOICE" {print $2; f = 1} $1 == "NONE" && !f {print "NONE"; f = 1} END {if (!f) print "-"}' "$out")" \
     "builtin=$(sed -n 's/^BUILTIN //p' "$out")$(sed -n 's/^FALLBACK / fallback=/p' "$out" | tr ' ' '_' | sed 's/^_/ /')" \
     >>"$SCHED_LOG" 2>/dev/null || true
@@ -1201,7 +1243,7 @@ sched_record() {   # GUEST TENANT MEM -> scheduler.log line + $PLACEMENT/<guest>
 pick_node() {   # TENANT NAME MEM CPUS DISK_MB IMAGE POLICY GROUP "HINTS" -> node (under the lock)
   if ! node=$(sched_decide "$@"); then
     sched_record "$2" "$1" "$3"
-    die "placement policy $7: $(sed -n 's/^NONE *//p' "$TMPD/sched.out" | head -n 1)"
+    die "${7:+placement policy $7: }$(sed -n 's/^NONE *//p' "$TMPD/sched.out" | head -n 1)"
   fi
   sched_record "$2" "$1" "$3"
   [ -n "$node" ] || die "no Ready node has $3 MB RAM free (hubctl nodes)"
@@ -1232,7 +1274,7 @@ place_args() {   # parses the options of place / sched input into globals
   is_num "$pcpus" || die "--cpus: a number"
   [ -z "$ppol" ] || is_policy "$ppol" || die "--policy: a-z, 0-9, '-', '_'"
   [ -z "$pgrp" ] || is_group "$pgrp" || die "--group: a-z, 0-9, '-'"
-  ppol=$(sched_policy "$ppol" "$pt")
+  if requires_physical_spread "$phints"; then ppol=""; else ppol=$(sched_policy "$ppol" "$pt"); fi
   phints=${phints# }
 }
 
@@ -1247,6 +1289,7 @@ cmd_place() {
     p=$(sed -n 's/^PLACE //p' "$TMPD/sched.out")
     case $p in
       "- none") echo "no node: $(sed -n 's/^NONE *//p' "$TMPD/sched.out" | head -n 1)" ;;
+      *" physical-spread") echo "${p% *}  (on an unused physical host)" ;;
       *) echo "${p% *}  (by the ${p#* } rule; policy $ppol, mode $SCHED_MODE)" ;;
     esac
   fi
@@ -1340,12 +1383,13 @@ cmd_vm_add() {   # TENANT NAME [NODE] [--image I] [--node N] [--ip A] [--mem MB]
   printf '%s' "$disk" | grep -Eq '^[0-9]+[MG]$' || die "--disk: e.g. 10G"
   sn=$(tenant_subnet "$t")
   sched_tmp
-  policy=$(sched_policy "$policy" "$t")
+  if requires_physical_spread "$hints"; then policy=""; else policy=$(sched_policy "$policy" "$t"); fi
 
   # schedule + allocate under the lock, create outside it, roll back on failure
   lock
   if has "$VMS" "$g"; then die "guest $g exists"; fi
   if [ -n "$node" ]; then
+    if requires_physical_spread "$hints"; then die "--node cannot be combined with strict physical spread"; fi
     [ "$node" = hub ] || has "$NODES" "$node" || die "no node $node"
     f=$(mem_free "$node")
     [ "$f" -ge "$mem" ] || echo "warning: $node has $f MB RAM free by the bookings, $g asks for $mem MB (forced with --node)" >&2

@@ -38,7 +38,7 @@ def parse(text):
         elif key == "PLACE":
             node, _, by = rest.partition(" ")
             d["node"] = None if node == "-" else node
-            d["by"] = by or None            # plugin | builtin | forced | none
+            d["by"] = by or None            # plugin | builtin | physical-spread | forced | none
         elif key == "RANK":
             f = rest.split()
             if len(f) >= 2:

@@ -56,6 +56,8 @@ class FakeApi(BaseHTTPRequestHandler):
             return self.reply(401, {"detail": "not logged in"})
         if self.path == "/auth/me":
             return self.reply(200, me)
+        if self.path == "/api/metrics/usage" and self.path in DATA:
+            return self.reply(200 if me["tenant"] == "tenant-a" else 403, DATA[self.path])
         if self.path in DATA:
             return self.reply(200 if me["role"] == "provider" else 403, DATA[self.path])
         self.reply(404, {"detail": "nope"})
@@ -171,6 +173,66 @@ class MeterTest(unittest.TestCase):
         rows = M.sample_once(cfg, self.api, save=False, log=lambda _: None)
         self.assertEqual({row[4]: (row[7], row[9]) for row in rows},
                          {"tenant-a": (0.125, 2.5), "tenant-b": (0.25, 5.0)})
+
+    def test_application_and_customer_command_metrics(self):
+        def container(tenant, name, **extra):
+            return dict(tenant=tenant, name=name, state="running", status="running", **extra)
+
+        inventory = [
+            container("tenant-a", "paas-notes-router", image="nginx:alpine", expose="ports"),
+            container("tenant-a", "paas-notes-r01-123456789"),
+            container("tenant-a", "paas-notes-r02-123456789"),
+            container("tenant-b", "paas-notes-router", image="nginx:alpine", expose="ports"),
+        ]
+        router_a = "/addon/containers/paas-notes-router/paas-requests?tenant=tenant-a"
+        router_b = "/addon/containers/paas-notes-router/paas-requests?tenant=tenant-b"
+        customers = [
+            {"customer_id": 1, "customer": "alice@example.test", "notes": 2, "storage_bytes": 12, "api_requests": 10},
+            {"customer_id": 2, "customer": "bob@example.test", "notes": 1, "storage_bytes": 4, "api_requests": 6},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            metrics = [m for m in self.cfg["metrics"] if m["name"].startswith(("paas-", "saas-"))]
+            cfg = {**self.cfg, "db": os.path.join(tmp, "meter.db"), "metrics": metrics, "interval_minutes": 30}
+            source = os.path.join(tmp, "saas.json")
+            with open(source, "w") as f:
+                json.dump([{"tenant": "tenant-a", "app": "notes", "url": cfg["api"], "token_file": "token"}], f)
+            with open(os.path.join(tmp, "token"), "w") as f:
+                f.write("tok:alice\n")
+            with patch.dict(os.environ, VDC_CONTAINERS=cfg["api"], VDC_SAAS_METER_CONFIG=source), patch.dict(DATA, {
+                "/addon/containers?state=true": inventory,
+                router_a: {"requests": 30, "epoch": "boot-a"},
+                router_b: {"requests": 70, "epoch": "boot-b"},
+                "/api/metrics/usage": {"customers": customers},
+            }):
+                def quantities(rows):
+                    return {(m, tenant, vm): qty for m, _, _, _, tenant, vm, _, qty, _, _ in rows}
+
+                app = ("paas-requests", "tenant-a", "paas:notes")
+                alice = ("saas-customer-requests", "tenant-a", "saas:notes/customer:1")
+                bob = ("saas-customer-requests", "tenant-a", "saas:notes/customer:2")
+                initial = quantities(M.sample_once(cfg, self.api))
+                self.assertEqual((initial[app], initial[alice], initial[bob]), (0, 0, 0))
+                self.assertEqual(initial[("paas-app-hours", "tenant-a", "paas:notes")], 0.5)
+                self.assertNotIn(("paas-app-hours", "tenant-b", "paas:notes"), initial)
+                DATA[router_a]["requests"] += 12
+                DATA[router_b]["requests"] += 4
+                customers[0]["api_requests"] += 5
+                customers[1]["api_requests"] += 2
+                for save in (False, False, True):
+                    amounts = quantities(M.sample_once(cfg, self.api, save=save))
+                    self.assertEqual((amounts[app], amounts[alice], amounts[bob]), (12, 5, 2))
+                    self.assertEqual(amounts[("paas-requests", "tenant-b", "paas:notes")], 4)
+                    self.assertEqual(amounts[("saas-customer-storage", "tenant-a", "saas:notes/customer:1")], 6)
+                    self.assertEqual(amounts[("saas-customer-notes", "tenant-a", "saas:notes/customer:2")], 0.5)
+                self.assertEqual(quantities(M.sample_once(cfg, self.api))[app], 0)
+                DATA[router_a] = {"requests": 500, "epoch": "boot-a-new"}
+                self.assertEqual(quantities(M.sample_once(cfg, self.api))[app], 0)
+                DATA[router_a]["requests"] += 3
+                self.assertEqual(quantities(M.sample_once(cfg, self.api))[app], 3)
+                report = M.report(cfg, tenant="tenant-a")
+                self.assertEqual({line["tenant"] for line in report["lines"]}, {"tenant-a"})
+                self.assertEqual(next(line["quantity"] for line in report["lines"] if line["metric"] == app[0]), 15)
+                self.assertNotIn("alice@example.test", json.dumps(report))
 
     def test_cli_preview_and_report_in_idr(self):
         with tempfile.TemporaryDirectory() as tmp:

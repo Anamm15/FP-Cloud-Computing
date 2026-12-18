@@ -347,16 +347,24 @@ def host_spokes(kit, hosts):
     return hosts
 
 
-def spoke_hints(hosts):
-    hints = {"paas_spoke": "required"}
+def physical_host_id(spoke):
+    # cluster.sh encodes HOST_ID followed by the two-digit spoke number.
+    match = re.fullmatch(r"hv([1-9][0-9]{0,2})([0-9]{2})", spoke or "")
+    if match and 1 <= int(match[1]) <= 254 and match[2] != "00":
+        return int(match[1])
+    return None
+
+
+def physical_spread_hints(occupied):
+    hints = {"paas_physical": "required"}
     chunks = []
-    for spoke in sorted({h["spoke"] for h in hosts if h["spoke"]}):
-        if chunks and len(chunks[-1]) + len(spoke) + 1 <= 40:
-            chunks[-1] += ":" + spoke
+    for host_id in map(str, sorted(occupied)):
+        if chunks and len(chunks[-1]) + len(host_id) + 1 <= 40:
+            chunks[-1] += ":" + host_id
         else:
-            chunks.append(spoke)
-    if len(chunks) > 3 or any(len(chunk) > 40 for chunk in chunks):
-        raise Fail(409, "Too many existing spokes to request strict placement")
+            chunks.append(host_id)
+    if len(chunks) > 3:
+        raise Fail(409, "Too many existing physical hosts to request strict placement")
     hints.update({f"avoid_{index}": chunk for index, chunk in enumerate(chunks, 1)})
     return hints
 
@@ -374,12 +382,13 @@ def create_host(kit, me, log, spread=False):
     spec = {"flavor": Conf.host_flavor, "image": Conf.host_image}
     if spread:
         host_spokes(kit, hosts)
-        spec["placement"] = {"group": "paas-hosts", "hints": spoke_hints(hosts)}
+        occupied = {physical_host_id(h["spoke"]) for h in hosts} - {None}
+        spec["placement"] = {"group": "paas-hosts", "hints": physical_spread_hints(occupied)}
         preview = kit.call("POST", "/tenant/placement/preview", spec)
-        if preview["policy"] != "paas-spread" or preview["mode"] != "active":
-            raise Fail(409, "The tenant needs the active paas-spread scheduler policy")
-        if not preview["fits"] or preview["by"] != "plugin":
-            raise Fail(409, preview.get("reason") or "No distinct eligible spoke is available")
+        if not preview["fits"]:
+            raise Fail(409, preview.get("reason") or "No eligible spoke on an unused physical host")
+        if preview["by"] != "physical-spread":
+            raise Fail(409, "Update the hub to enable built-in physical host placement")
     ensure_tenant_key(kit, log)
     taken = {h["name"] for h in q("SELECT name FROM hosts")}
     for n in range(1, 100):
@@ -406,10 +415,9 @@ def create_host(kit, me, log, spread=False):
         node = result.get("node")
         spoke = node if node and node != "hub" else None
         placement = result.get("placement") or {}
-        if spread and (not spoke or spoke in {host["spoke"] for host in hosts}
-                       or placement.get("policy") != "paas-spread"
-                       or placement.get("mode") != "active" or placement.get("by") != "plugin"):
-            raise Fail(409, "VM creation did not verify an unoccupied spoke under paas-spread. "
+        host_id = physical_host_id(spoke)
+        if spread and (host_id is None or host_id in occupied or placement.get("by") != "physical-spread"):
+            raise Fail(409, "VM creation did not verify an unused physical host. "
                             "Inspect and remove the failed empty host before retrying.")
         vm = kit.call("GET", f"/tenant/vms/{name}")
         user = next((g["user"] for g in kit.call("GET", "/tenant/access")["guests"] if g["name"] == name), None)
@@ -774,6 +782,7 @@ def one_host(name):
 def host_out(h):
     return dict(name=h["name"], tenant=h["tenant"], ip=h["ip"], flavor=h["flavor"], vcpus=h["vcpus"], mem_mb=h["mem_mb"],
                 free_mb=max(0, free_mb(h)), status=h["status"], error=h["error"], created=h["created"], spoke=h["spoke"],
+                physical_host_id=physical_host_id(h["spoke"]),
                 containers=[c["name"] for c in q("SELECT name FROM containers WHERE host=?", (h["name"],))],
                 stacks=[s["name"] for s in q("SELECT name FROM stacks WHERE host=?", (h["name"],))])
 
@@ -831,6 +840,45 @@ def find(table, me, name, query):
     if len(rows) > 1:
         raise Fail(409, f"{name} exists in several tenants: add ?tenant=")
     return rows[0]
+
+
+def paas_request_counter(container, host):
+    if not re.fullmatch(r"paas-[a-z][a-z0-9-]{0,11}-router", container["name"]) or (
+        container["image"] != "nginx:alpine" or container["expose"] != "ports"
+    ):
+        raise Fail(404, "no PaaS router request counter")
+    # The private Nginx listener appends two bytes per control request. Subtract
+    # those and the scrape itself from stub_status's process-wide total.
+    probe = r'''
+size() { stat -c %s /dev/shm/paas-control.log 2>/dev/null || printf '0\n'; }
+for attempt in 1 2 3; do
+    before=$(size)
+    status=$(wget -q -T 2 -O - http://127.0.0.1:8081/requests)
+    after=$(size)
+    if [ "$after" -eq "$before" ]; then
+        sleep 0.05
+        after=$(size)
+    fi
+    if [ "$after" -eq "$((before + 2))" ]; then
+        cat /proc/sys/kernel/random/boot_id
+        awk '{print $22}' /proc/1/stat
+        printf '%s\n' "$status"
+        printf '%s\n' "$((after / 2))"
+        exit 0
+    fi
+done
+exit 1
+'''
+    code, output = ssh(host, ["exec", container["name"], "sh", "-ec", probe], timeout=12, check=False)
+    lines = output.splitlines()
+    if code or len(lines) != 7 or lines[3].split() != ["server", "accepts", "handled", "requests"]:
+        raise Fail(503, "router counter unavailable; apply the updated PaaS router configuration")
+    counts = lines[4].split()
+    if (len(counts) != 3 or not counts[2].isdigit() or not lines[6].isdigit()
+            or not re.fullmatch(r"[a-f0-9-]{36}", lines[0]) or not lines[1].isdigit()):
+        raise Fail(503, "invalid router request counter")
+    total = int(counts[2]) - int(lines[6])
+    return {"requests": max(0, total), "epoch": f"{container['created']}/{lines[0]}/{lines[1]}"}
 
 
 # ------------------------------------------------------------------------------- HTTP
@@ -892,7 +940,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == ["config"] and m == "GET":
             return 200, dict(host_flavor=Conf.host_flavor, host_image=Conf.host_image, max_hosts=Conf.max_hosts,
                              reserve_mb=Conf.reserve_mb, host_ports=f"{Conf.host_ports[0]}-{Conf.host_ports[1]}",
-                             expose=list(EXPOSE), catalog=Conf.catalog, host_selection=True, spoke_placement=True,
+                             expose=list(EXPOSE), catalog=Conf.catalog, host_selection=True, spoke_placement=True, physical_host_placement=True,
                              verified_scale_down=True)
         # jobs
         if p[:1] == ["jobs"]:
@@ -1018,6 +1066,8 @@ class Handler(BaseHTTPRequestHandler):
                 return 202, {"job": jid, "status_url": f"{PREFIX}/jobs/{jid}"}
             if not h or h["status"] != "ready" or c["status"] not in ("running", "stopped"):
                 raise Fail(409, f"{c['name']} is {c['status']}")
+            if p[1:] == ["paas-requests"] and m == "GET":
+                return 200, paas_request_counter(c, h)
             if len(p) == 2 and p[1] in ("start", "stop", "restart") and m == "POST":
                 ssh(h, [p[1], c["name"]], timeout=120)
                 st = "stopped" if p[1] == "stop" else "running"

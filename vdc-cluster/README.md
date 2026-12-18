@@ -882,5 +882,5 @@ guest from there: what stops you?
 | cloud API doesn't answer | `sudo ./cluster.sh cloud logs api`; is port 36100 taken? |
 | cloud jobs stay queued | `sudo ./cluster.sh cloud status`: the worker or the private Redis is not running (`cloud start`) |
 | `cloud install` says no redis-server and no make/cc | install `make` and `gcc`, or put a `redis-server` binary on PATH, or set `CLOUD_QUEUE=sqlite` |
-| a tunnel answers 502 "no public address" | the main PC can't reach Cloudflare (UDP 7844 or TCP 443); try `CLOUD_TUNNEL_PROTOCOL=http2` |
+| a tunnel answers 502 "no public address" | the main PC can't reach Cloudflare (UDP 7844 or TCP 7844); try `CLOUD_TUNNEL_PROTOCOL=http2` |
 | a tunnel URL opens but shows an error | the service in the guest isn't listening on that port, or the guest has no route back (created before the gateway) |

@@ -9,9 +9,9 @@ import type { Db } from "./db";
 export async function recordRequest(db: Db, userId: number): Promise<void> {
   try {
     await db.query(
-      `INSERT INTO usage_daily (user_id, day, requests) VALUES ($1, CURRENT_DATE, 1)
+      `INSERT INTO usage_daily (user_id, day, requests) VALUES ($1, $2::date, 1)
        ON CONFLICT (user_id, day) DO UPDATE SET requests = usage_daily.requests + 1`,
-      [userId],
+      [userId, new Date().toISOString().slice(0, 10)],
     );
   } catch (err) {
     // Metering must never break the customer's request.
@@ -20,6 +20,7 @@ export async function recordRequest(db: Db, userId: number): Promise<void> {
 }
 
 export interface CustomerUsage {
+  customer_id: number;
   customer: string;
   notes: number;
   storage_bytes: number;
@@ -29,12 +30,13 @@ export interface CustomerUsage {
 /** Usage per customer. `since` (YYYY-MM-DD) limits the request count to days on or after it. */
 export async function usageReport(db: Db, since?: string): Promise<CustomerUsage[]> {
   const { rows } = await db.query<{
+    customer_id: number;
     customer: string;
     notes: string | number;
     storage_bytes: string | number;
     api_requests: string | number;
   }>(
-    `SELECT u.email AS customer,
+    `SELECT u.id AS customer_id, u.email AS customer,
             COALESCE(n.notes, 0) AS notes,
             COALESCE(n.storage_bytes, 0) AS storage_bytes,
             COALESCE(r.api_requests, 0) AS api_requests
@@ -52,6 +54,7 @@ export async function usageReport(db: Db, since?: string): Promise<CustomerUsage
     [since ?? "1970-01-01"],
   );
   return rows.map((r) => ({
+    customer_id: r.customer_id,
     customer: r.customer,
     notes: Number(r.notes),
     storage_bytes: Number(r.storage_bytes),

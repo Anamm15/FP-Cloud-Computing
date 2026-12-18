@@ -37,6 +37,56 @@
       "price": 25
     },
     {
+      "name": "paas-app-hours",
+      "label": "PaaS app runtime",
+      "description": "one active application when its router and at least one replica are running",
+      "source": "command",
+      "command": "python3 examples/paas_saas.py app-hours",
+      "kind": "gauge",
+      "unit": "app-hour",
+      "price": 0
+    },
+    {
+      "name": "paas-requests",
+      "label": "PaaS HTTP requests",
+      "description": "HTTP requests received by the application's public router",
+      "source": "command",
+      "command": "python3 examples/paas_saas.py app-requests",
+      "kind": "counter",
+      "unit": "request",
+      "price": 0
+    },
+    {
+      "name": "saas-customer-requests",
+      "label": "SaaS customer activity",
+      "description": "authenticated Notes requests per customer",
+      "source": "command",
+      "command": "python3 examples/paas_saas.py saas-requests",
+      "kind": "counter",
+      "unit": "request",
+      "price": 0
+    },
+    {
+      "name": "saas-customer-notes",
+      "label": "SaaS customer notes",
+      "description": "notes held per customer over time",
+      "source": "command",
+      "command": "python3 examples/paas_saas.py saas-notes",
+      "kind": "gauge",
+      "unit": "note-hour",
+      "price": 0
+    },
+    {
+      "name": "saas-customer-storage",
+      "label": "SaaS customer storage",
+      "description": "UTF-8 bytes in note titles and bodies per customer over time",
+      "source": "command",
+      "command": "python3 examples/paas_saas.py saas-storage",
+      "kind": "gauge",
+      "unit": "byte-hour",
+      "price": 0
+    },
+    {
       "name": "internet",
       "label": "Internet access",
       "description": "a tenant whose guests may reach the internet",

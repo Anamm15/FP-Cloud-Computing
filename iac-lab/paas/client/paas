@@ -96,6 +96,12 @@ def main():
     deploy.add_argument("app")
     deploy.add_argument("image")
     deploy.add_argument("--port", type=int)
+    deploy.add_argument("--replicas", type=int)
+    deploy.add_argument("--storage", help="attach tenant PostgreSQL storage")
+    deploy.add_argument("--env-file", type=Path, help="read environment variables from a local JSON object")
+    storage = commands.add_parser("storage", help="manage tenant PostgreSQL storage")
+    storage_commands = storage.add_subparsers(dest="storage_command", required=True)
+    storage_commands.add_parser("create", help="provision or start PostgreSQL").add_argument("name")
     scale = commands.add_parser("scale", help="change the replica count")
     scale.add_argument("app")
     scale.add_argument("replicas", type=int)
@@ -116,7 +122,19 @@ def main():
                 raise Error("Run paas login first")
             profile = json.loads(PROFILE.read_text())
             base, token = origin(profile["provider"]), profile["token"]
-            job = call(base, PREFIX + "/jobs", "POST", sys.argv[1:], token=token)["id"]
+            argv = sys.argv[1:]
+            if args.command == "deploy":
+                argv = ["deploy", args.app, args.image]
+                for key in ("port", "replicas", "storage"):
+                    value = getattr(args, key)
+                    if value is not None:
+                        argv.extend((f"--{key}", str(value)))
+                if args.env_file:
+                    env = json.loads(args.env_file.read_text())
+                    if not isinstance(env, dict) or not all(isinstance(value, str) for value in env.values()):
+                        raise Error("deploy --env-file requires a JSON object with string values")
+                    argv.extend(("--env-json", json.dumps(env)))
+            job = call(base, PREFIX + "/jobs", "POST", argv, token=token)["id"]
             print(f"Waiting for provider job {job}...", file=sys.stderr)
             deadline = time.monotonic() + 7300
             while time.monotonic() < deadline:

@@ -15,9 +15,10 @@ import uuid
 
 import requests
 
+from controller import OPERATIONS
+
 HERE = Path(__file__).resolve().parent
 PREFIX = "/addon/paas"
-OPERATIONS = {"deploy", "scale", "logs", "env", "delete", "list"}
 MAX_JOBS = 128
 JOB_RETENTION = 3600
 
@@ -126,7 +127,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < length <= 32768:
                 raise ValueError
             argv = json.loads(self.rfile.read(length))
-            if (not isinstance(argv, list) or not 1 <= len(argv) <= 5
+            if (not isinstance(argv, list) or not 1 <= len(argv) <= 11
                     or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
                     or argv[0] not in OPERATIONS):
                 raise ValueError

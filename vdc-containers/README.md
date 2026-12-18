@@ -133,10 +133,10 @@ ready host in the caller's tenant. The job fails if that host is unavailable or 
 memory. Omitting `host` keeps the default placement behavior.
 
 To provision a PaaS container host, send `{"spread": true}` to
-`POST /addon/containers/hosts` as a tenant. This requires the active
-`paas-spread` policy. The service verifies the chosen spoke from the Cloud API
-job result before marking the host ready. Use
-`GET /addon/containers/hosts?placement=true` to read tenant host placement.
+`POST /addon/containers/hosts` as a tenant. The hub selects a Ready spoke on a
+physical host unused by the tenant’s other container hosts. The service checks
+the VM job result before marking the host ready. Use
+`GET /addon/containers/hosts?placement=true` to read `spoke` and `physical_host_id`.
 
 A host is a normal VM of the tenant, so the tenant's own SSH keys work on it too, and
 `docker ps` there shows the containers (labelled `vdc.managed=1`). What separates tenants is the

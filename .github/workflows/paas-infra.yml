@@ -106,9 +106,9 @@ jobs:
           with open(sys.argv[1]) as report:
               app, = json.load(report)
           replicas = app["replicas"]
-          spokes = {replica["spoke"] for replica in replicas}
-          if len(replicas) != 2 or None in spokes or len(spokes) != 2:
-              raise SystemExit("Expected two replicas on distinct verified spokes")
+          physical_hosts = {replica["physical_host_id"] for replica in replicas}
+          if len(replicas) != 2 or None in physical_hosts or len(physical_hosts) != 2:
+              raise SystemExit("Expected two replicas on distinct verified physical hosts")
           if any(replica["state"] != "running" for replica in replicas):
               raise SystemExit("Expected both replicas to be running")
           url = app.get("url") or ""

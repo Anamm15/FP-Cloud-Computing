@@ -257,7 +257,7 @@ class PlacementIn(BaseModel):
     group: Optional[str] = Field(None, pattern=GROUP, examples=["web"],
                                  description="guests of one group (of this tenant) are kept on different nodes where the policy can")
     hints: dict[str, str] = Field(default_factory=dict, examples=[{"prefer_host": "2"}],
-                                  description="up to 4 KEY: VALUE for the placement policy (soft; a policy may ignore them)")
+                                  description="up to 4 KEY: VALUE pairs; paas_physical=required enforces physical host spread")
 
     @field_validator("hints")
     @classmethod
@@ -278,7 +278,7 @@ class PlacementPreviewIn(BaseModel):
 
 class PlacementPreviewOut(BaseModel):
     fits: bool                        # a node would take it now (no promise: decided again at creation)
-    by: Optional[str] = None          # plugin | builtin: which rule would place it
+    by: Optional[str] = None          # plugin | builtin | physical-spread
     policy: Optional[str] = None
     mode: Optional[str] = None        # off | shadow | active
     reason: Optional[str] = None      # why not, when it does not fit
@@ -311,7 +311,7 @@ class PlacementOut(BaseModel):
     policy: Optional[str] = None
     mode: Optional[str] = None
     node: Optional[str] = None        # where it goes / went (None: nowhere)
-    by: Optional[str] = None          # plugin | builtin | forced | none
+    by: Optional[str] = None          # plugin | builtin | physical-spread | forced | none
     builtin: Optional[str] = None     # what the built-in rule chose
     plugin: Optional[str] = None
     choice: Optional[str] = None      # what the policy chose (shadow mode: logged only)

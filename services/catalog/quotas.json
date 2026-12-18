@@ -2,7 +2,7 @@
   "student": {
     "max_vms": 2,
     "max_vcpus": 2,
-    "max_mem_mb": 1536,
+    "max_mem_mb": 2048,
     "max_disk_gb": 15,
     "max_tunnels": 0,
     "max_ips": 0,

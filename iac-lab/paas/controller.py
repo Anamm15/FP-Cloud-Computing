@@ -20,11 +20,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vdc_api import Vdc
 
 import router
+import storage
 
 ADDON = "/addon/containers"
 APP = re.compile(r"[a-z][a-z0-9-]{0,11}")
 ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 IMAGE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,199}")
+OPERATIONS = {"deploy", "scale", "logs", "env", "delete", "list", "storage"}
 
 
 class Error(Exception):
@@ -109,6 +111,12 @@ def router_name(app):
     return f"paas-{app}-router"
 
 
+def storage_name(name):
+    if not APP.fullmatch(name):
+        raise Error("storage name: 1–12 lowercase letters, digits or hyphens, starting with a letter")
+    return f"paasdb-{name}"
+
+
 def replica_names(app, containers):
     pattern = re.compile(rf"paas-{re.escape(app)}-r[0-9]{{2}}-[a-f0-9]{{9}}")
     return {c["name"]: c for c in containers if pattern.fullmatch(c["name"])}
@@ -131,8 +139,9 @@ def published_url(ports):
     return None
 
 
-def ready_spokes(hosts):
-    return {h["name"]: h["spoke"] for h in hosts if h["status"] == "ready" and h.get("spoke")}
+def ready_physical_hosts(hosts):
+    return {h["name"]: h["physical_host_id"] for h in hosts
+            if h["status"] == "ready" and h.get("physical_host_id") is not None}
 
 
 class Paas:
@@ -150,19 +159,63 @@ class Paas:
 
     def prepare_hosts(self, required):
         config = self.api.call("GET", "/config")
-        if not config.get("spoke_placement"):
-            raise Error("The CaaS add-on must support verified spoke placement")
+        if not config.get("physical_host_placement"):
+            raise Error("The CaaS add-on must support verified physical host placement")
         hosts = self.hosts()
-        while len(set(ready_spokes(hosts).values())) < required:
+        while len(set(ready_physical_hosts(hosts).values())) < required:
             if any(h["status"] != "ready" for h in hosts):
                 blocked = [f"{h['name']}: {h.get('error') or h['status']}"
                            for h in hosts if h["status"] != "ready"]
                 raise Error("Container hosts are not ready: " + ", ".join(blocked))
             if len(hosts) >= config["max_hosts"]:
-                raise Error(f"Need {required} distinct spokes. Check the tenant host limit and legacy placement.")
+                raise Error(f"Need {required} distinct physical hosts. Check the tenant host limit and legacy placement.")
             self.api.job("POST", "/hosts", {"spread": True})
             hosts = self.hosts()
-        return ready_spokes(hosts)
+        return ready_physical_hosts(hosts)
+
+    def storage_info(self, name):
+        container = self.api.call("GET", f"/{storage_name(name)}?state=true", missing=True)
+        if container and (
+            container["image"] != storage.IMAGE or container["expose"] != "internal"
+            or [port["port"] for port in container["ports"]] != [5432]
+            or not re.fullmatch(r"[a-f0-9]{64}", container["env"].get(storage.PASSWORD_ENV, ""))
+        ):
+            raise Error(f"{container['name']} conflicts with a managed PostgreSQL container")
+        return container
+
+    def create_storage(self, name):
+        container = self.storage_info(name)
+        if container is None:
+            ready = self.prepare_hosts(1)
+            hosts = self.hosts()
+            host = next((h["name"] for h in hosts if h["name"] in ready and h["free_mb"] >= storage.MEM_MB), None)
+            if host is None:
+                new_hosts = self.prepare_hosts(len(set(ready.values())) + 1).keys() - ready.keys()
+                host = next((h["name"] for h in self.hosts()
+                             if h["name"] in new_hosts and h["free_mb"] >= storage.MEM_MB), None)
+            if host is None:
+                raise Error(f"PostgreSQL needs {storage.MEM_MB} MB free on a ready PaaS container host")
+            self.api.job("POST", "", storage.spec(storage_name(name), host))
+            container = self.storage_info(name)
+        if container["status"] not in ("running", "stopped"):
+            raise Error(f"{container['name']} is {container['status']}; inspect its CaaS state")
+        if container["state"] != "running":
+            self.api.call("POST", f"/{container['name']}/start")
+        container_name = container["name"]
+        if self.api.exec(container_name, storage.CHECK)[0] != 0:
+            self.wait(lambda: self.api.exec(container_name, storage.BOOTSTRAP)[0] == 0,
+                      f"PostgreSQL initialization failed for {container_name}; inspect its logs", timeout=90)
+            self.wait(lambda: self.api.exec(container_name, storage.CHECK)[0] == 0,
+                      f"PostgreSQL login failed for {container_name}")
+        return storage.public_info(name, self.storage_info(name))
+
+    def bind_storage(self, name):
+        container = self.storage_info(name)
+        if not container:
+            raise Error(f"Storage {name} does not exist. Run paas storage create {name}")
+        if container["state"] != "running" or self.api.exec(container["name"], storage.CHECK)[0] != 0:
+            raise Error(f"Storage {name} is unavailable. Check its status with paas storage create {name}")
+        return {"PAAS_STORAGE": name, "DATABASE_URL": storage.database_url(container)}
 
     def loaded(self, name):
         code, output = self.api.exec(name, router.STATUS)
@@ -252,22 +305,22 @@ class Paas:
 
     def plan(self, app):
         hosts = self.hosts()
-        ready = ready_spokes(hosts)
+        ready = ready_physical_hosts(hosts)
         gateway, items = self.inventory(app.name, live=True)
         desired = app.names()
         changes = []
         if len(set(ready.values())) < app.replicas:
-            changes.append(f"ensure {app.replicas} distinct ready spokes (found {len(set(ready.values()))})")
+            changes.append(f"ensure {app.replicas} distinct ready physical hosts (found {len(set(ready.values()))})")
         running_router = gateway and gateway["state"] == "running"
         if not running_router:
             changes.append(f"ensure router {router_name(app.name)}")
         seen = set()
         for name in desired:
             item = items.get(name)
-            spoke = ready.get(item["host"]) if item else None
-            if not item or item["state"] != "running" or not spoke or spoke in seen:
-                changes.append(f"ensure replica {name} on a distinct spoke")
-            seen.add(spoke)
+            host_id = ready.get(item["host"]) if item else None
+            if not item or item["state"] != "running" or host_id is None or host_id in seen:
+                changes.append(f"ensure replica {name} on a distinct physical host")
+            seen.add(host_id)
         if running_router and all(
             name in items and items[name]["address"] and items[name]["ports"][0].get("host_port")
             for name in desired
@@ -294,55 +347,70 @@ class Paas:
             self.api.call("POST", f"/{name}/start")
         self.wait(lambda: self.loaded(name), f"router {name} did not become ready")
         with self.lock(name):
-            _, items = self.inventory(app.name)
-            active = self.routed(name, items)
-            occupied = [hosts.get(replica["host"]) for replica in active.values()]
-            if None in occupied or len(occupied) != len(set(occupied)):
-                raise Error("Existing replicas do not have verified distinct spokes. Redeploy after migrating legacy hosts.")
+            self.reconcile(app, hosts, name)
+        return changes
+
+    def reconcile(self, app, hosts, name):
+        # The caller holds the router lock across updates, draining, and replica deletion.
+        _, items = self.inventory(app.name)
+        active = self.routed(name, items)
+        self.routes(name, active)
+        active_names = {item["name"] for item in active.values()}
+        for old_name in sorted(items.keys() - active_names):
+            self.remove(old_name)
+        for index in sorted(active.keys() - set(range(1, app.replicas + 1)), reverse=True):
+            retired = active.pop(index)
             self.routes(name, active)
-            active_names = {item["name"] for item in active.values()}
-            for old_name in sorted(items.keys() - active_names):
-                self.remove(old_name)
-            for index in sorted(active.keys() - set(range(1, app.replicas + 1)), reverse=True):
-                retired = active.pop(index)
-                self.routes(name, active)
-                self.remove(retired["name"])
-            for index, replica in enumerate(app.names(), start=1):
-                previous = active.get(index)
-                if previous and previous["name"] == replica:
-                    candidate = self.api.call("GET", f"/{replica}?state=true")
-                    if candidate["state"] != "running":
-                        self.api.call("POST", f"/{replica}/start")
-                    self.wait(lambda: self.healthy(name, candidate), f"{replica} failed its HTTP check")
-                    continue
-                taken = {hosts[item["host"]] for item in active.values()}
-                host = next((h for h, spoke in hosts.items() if spoke not in taken), None)
-                if host is None and len(active) == 1:
-                    hosts = self.prepare_hosts(2)
-                    host = next(h for h, spoke in hosts.items() if spoke not in taken)
-                if host is not None:
-                    candidate = self.start_replica(app, replica, host, name)
-                    active[index] = candidate
-                    self.routes(name, active)
-                    if previous:
-                        self.remove(previous["name"])
-                    continue
-                # The other spokes keep serving while this slot is replaced on its own spoke.
-                if not any(self.healthy(name, item) for i, item in active.items() if i != index):
-                    raise Error("No other active replica passed its HTTP check; rollout is paused")
-                active.pop(index)
-                self.routes(name, active)
-                self.remove(previous["name"])
-                try:
-                    candidate = self.start_replica(app, replica, previous["host"], name)
-                except Error:
-                    saved = App(app.name, previous["image"], 1, previous["ports"][0]["port"], previous["env"])
-                    active[index] = self.start_replica(saved, previous["name"], previous["host"], name)
-                    self.routes(name, active)
-                    raise
+            self.remove(retired["name"])
+        occupied = set()
+        for index, item in sorted(active.items()):
+            host_id = hosts.get(item["host"])
+            if host_id is None:
+                raise Error("An existing replica has no verified physical host. Redeploy on registered spokes.")
+            if host_id not in occupied:
+                occupied.add(host_id)
+                continue
+            # Replace a replica carried over from the old spoke-only placement.
+            if not any(self.healthy(name, other) for i, other in active.items() if i != index):
+                raise Error("No other active replica passed its HTTP check; placement repair is paused")
+            del active[index]
+            self.routes(name, active)
+            self.remove(item["name"])
+        for index, replica in enumerate(app.names(), start=1):
+            previous = active.get(index)
+            if previous and previous["name"] == replica:
+                candidate = self.api.call("GET", f"/{replica}?state=true")
+                if candidate["state"] != "running":
+                    self.api.call("POST", f"/{replica}/start")
+                self.wait(lambda: self.healthy(name, candidate), f"{replica} failed its HTTP check")
+                continue
+            taken = {hosts[item["host"]] for item in active.values()}
+            host = next((h for h, host_id in hosts.items() if host_id not in taken), None)
+            if host is None and len(active) == 1:
+                hosts = self.prepare_hosts(2)
+                host = next(h for h, host_id in hosts.items() if host_id not in taken)
+            if host is not None:
+                candidate = self.start_replica(app, replica, host, name)
                 active[index] = candidate
                 self.routes(name, active)
-        return changes
+                if previous:
+                    self.remove(previous["name"])
+                continue
+            # The other hosts keep serving while this slot is replaced on its own host.
+            if not any(self.healthy(name, item) for i, item in active.items() if i != index):
+                raise Error("No other active replica passed its HTTP check; rollout is paused")
+            active.pop(index)
+            self.routes(name, active)
+            self.remove(previous["name"])
+            try:
+                candidate = self.start_replica(app, replica, previous["host"], name)
+            except Error:
+                saved = App(app.name, previous["image"], 1, previous["ports"][0]["port"], previous["env"])
+                active[index] = self.start_replica(saved, previous["name"], previous["host"], name)
+                self.routes(name, active)
+                raise
+            active[index] = candidate
+            self.routes(name, active)
 
     def start_replica(self, app, replica, host, gateway):
         candidate = self.create_replica(app, replica, host)
@@ -383,7 +451,7 @@ class Paas:
 
     def describe(self, app=None):
         items = self.api.call("GET", "?state=true")
-        spokes = ready_spokes(self.hosts())
+        hosts = {h["name"]: h for h in self.hosts() if h["status"] == "ready"}
         result = []
         for item in items:
             match = re.fullmatch(r"paas-([a-z][a-z0-9-]{0,11})-router", item["name"])
@@ -394,7 +462,9 @@ class Paas:
             result.append({
                 "app": match[1], "url": published_url(item["ports"]),
                 "router": item["name"], "replicas": [
-                    dict({k: c[k] for k in ("name", "host", "image", "state")}, spoke=spokes.get(c["host"]))
+                    dict({k: c[k] for k in ("name", "host", "image", "state")},
+                         spoke=hosts.get(c["host"], {}).get("spoke"),
+                         physical_host_id=hosts.get(c["host"], {}).get("physical_host_id"))
                     for _, c in sorted(active.items())
                 ],
             })
@@ -409,9 +479,6 @@ def manifest(path):
     return [App(name, **spec) for name, spec in data["apps"].items()]
 
 
-OPERATIONS = {"deploy", "scale", "logs", "env", "delete", "list"}
-
-
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -419,6 +486,11 @@ def arguments(argv=None):
     deploy.add_argument("app")
     deploy.add_argument("image")
     deploy.add_argument("--port", type=int)
+    deploy.add_argument("--replicas", type=int)
+    deploy.add_argument("--storage")
+    deploy.add_argument("--env-json", type=json.loads, default={})
+    storage_commands = commands.add_parser("storage").add_subparsers(dest="storage_command", required=True)
+    storage_commands.add_parser("create").add_argument("name")
     scale = commands.add_parser("scale")
     scale.add_argument("app")
     scale.add_argument("replicas", type=int)
@@ -443,6 +515,8 @@ def execute(paas, args):
         return None
     if args.command == "list":
         return paas.describe(args.app)
+    if args.command == "storage":
+        return paas.create_storage(args.name)
     gateway, items = paas.inventory(args.app)
     if args.command == "logs":
         if not gateway:
@@ -455,7 +529,18 @@ def execute(paas, args):
     active = gateway and gateway["status"] == "running" and paas.routed(gateway["name"], items)
     if args.command == "deploy":
         current = paas.current(args.app) if active else App(args.app, args.image)
-        app = replace(current, image=args.image, port=args.port if args.port is not None else current.port)
+        if not isinstance(args.env_json, dict) or "PAAS_STORAGE" in args.env_json:
+            raise Error("deploy environment requires a JSON object without PAAS_STORAGE")
+        binding = args.storage if args.storage is not None else current.env.get("PAAS_STORAGE")
+        if binding is not None and "DATABASE_URL" in args.env_json:
+            raise Error("DATABASE_URL is managed by the storage binding")
+        app = replace(
+            current, image=args.image, port=current.port if args.port is None else args.port,
+            replicas=current.replicas if args.replicas is None else args.replicas,
+            env={**current.env, **args.env_json},
+        )
+        if binding is not None:
+            app = replace(app, env={**app.env, **paas.bind_storage(binding)})
     else:
         current = paas.current(args.app)
         if args.command == "scale":
@@ -464,6 +549,8 @@ def execute(paas, args):
             key, separator, value = args.assignment.partition("=")
             if not separator:
                 raise Error("use env APP KEY=VALUE")
+            if key == "PAAS_STORAGE" or (key == "DATABASE_URL" and "PAAS_STORAGE" in current.env):
+                raise Error(f"{key} is managed by the storage binding")
             app = replace(current, env={**current.env, key: value})
     paas.apply(app)
     return paas.describe(app.name)

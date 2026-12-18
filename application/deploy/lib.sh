@@ -20,9 +20,15 @@ CONTAINER_API="$VDC_PORTAL/addon/containers"
 
 DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SECRETS_DIR="$DEPLOY_DIR/.secrets"          # git-ignored
-DB_CONTAINER=${DB_CONTAINER:-notes-db}
-DB_NAME=notes
-DB_USER=notes
+PAAS_STORAGE=${PAAS_STORAGE:-notes}
+DB_CONTAINER=${DB_CONTAINER:-paasdb-$PAAS_STORAGE}
+DB_NAME=${DB_NAME:-app}
+DB_USER=${DB_USER:-app}
+
+paas_login() {
+    need paas
+    printf '%s\n' "$VDC_PASS" | paas login "$VDC_PORTAL" "$VDC_USER" --password-stdin
+}
 
 # Tenant bearer token from the Cloud API (the portal forwards POST /auth/token).
 tenant_token() {
@@ -45,14 +51,4 @@ caas() {   # METHOD PATH [JSON]
 db_exec() {   # SHELL_COMMAND
     jq -cn --arg cmd "$1" '{command: ["sh", "-c", $cmd]}' |
         caas POST "/$DB_CONTAINER/exec" --data-binary @-
-}
-
-# postgres://user:pass@address:host_port/db for the replicas (tenant-internal address).
-database_url() {
-    local password info address port
-    password=$(cat "$SECRETS_DIR/db-password") || die "missing $SECRETS_DIR/db-password: run setup-database.sh"
-    info=$(caas GET "/$DB_CONTAINER") || die "database container $DB_CONTAINER not found"
-    address=$(jq -er '.address' <<<"$info")
-    port=$(jq -er '.ports[0].host_port' <<<"$info")
-    printf 'postgres://%s:%s@%s:%s/%s' "$DB_USER" "$password" "$address" "$port" "$DB_NAME"
 }

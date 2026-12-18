@@ -1,5 +1,9 @@
 # Placement through the API: the hub's scheduler decides (hubctl vm add / place); the API passes a
 # tenant's group and hints, previews, sets tenant policies and shows how a VM was placed.
+import os
+import subprocess
+from pathlib import Path
+
 from tests.conftest import login, run_jobs
 
 H = {}
@@ -99,3 +103,34 @@ def test_openapi_lists_placement(client):
     assert {"/tenant/placement/preview", "/provider/placement", "/provider/placement/candidates",
             "/provider/placement/log", "/provider/tenants/{name}/placement", "/provider/vms/{name}/placement",
             "/audit/placement"} <= set(paths)
+
+
+def test_hub_enforces_physical_spread_independently_of_tenant_policy(tmp_path):
+    hubctl = Path(__file__).resolve().parents[2] / "hub/rootfs/usr/local/sbin/hubctl"
+    lib = tmp_path / "lib.sh"
+    lib.write_text('POLL=300\nis_num() { test "$1" -ge 0; }\n')
+    script = tmp_path / "hubctl"
+    script.write_text(hubctl.read_text().replace("/usr/local/lib/lab/lib.sh", str(lib))
+                      .replace("/run/lab-hub.lock", str(tmp_path / "hub.lock")))
+    for directory in ("caps", "seen"):
+        (tmp_path / directory).mkdir()
+    (tmp_path / "nodes").write_text("hv101\nhv102\nhv201\n")
+    for node, ram in [("hv101", 8192), ("hv102", 8192), ("hv201", 4096)]:
+        (tmp_path / "seen" / node).touch()
+        (tmp_path / "caps" / node).write_text(f"{ram} 2\n")
+    (tmp_path / "vms").write_text("container-host tenant-s hv101 alpine 10.0.0.5 2048 mac 2\n")
+    (tmp_path / "groups").write_text("container-host paas-hosts\n")
+    (tmp_path / "policies").write_text("tenant-s unavailable-plugin\n")
+    args = ["sh", str(script), "place", "--mem", "2048", "--cpus", "2", "--tenant", "tenant-s",
+            "--explain", "--hint", "paas_physical=required"]
+
+    for mode in ("off", "shadow", "active"):
+        env = dict(os.environ, LAB_STATE=str(tmp_path), LAB_LOG=str(tmp_path), SCHED_MODE=mode)
+        assert subprocess.check_output(args + ["--group", "paas-hosts"], env=env, text=True).strip() == (
+            "PLACE hv201 physical-spread")
+        assert subprocess.check_output(args + ["--hint", "avoid_1=1"], env=env, text=True).strip() == (
+            "PLACE hv201 physical-spread")
+        denied = subprocess.check_output(args + ["--group", "paas-hosts", "--hint", "avoid_1=2"],
+                                         env=env, text=True)
+        assert denied.splitlines() == [
+            "NONE no Ready spoke with capacity on an unused physical host", "PLACE - none"]

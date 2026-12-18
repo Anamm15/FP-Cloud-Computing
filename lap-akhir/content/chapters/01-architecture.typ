@@ -45,7 +45,7 @@ Our cloud separates four layers across five physical laptops. Each layer calls o
     #layer-box("LAYER 3 - Platform as a Service (PaaS)  |  Owners: P1 (Iqy), P2 (Hafizh), P3 (Anam), P5 (Alif)")[
       #grid(columns: (1fr, 1fr, 1fr), gutter: 6pt,
         [*PaaS Controller & CLI* \ `deploy`, `scale`, `logs`, `env`, `delete`, rolling update],
-        [*Nginx Router & Autoscaler* \ 1 campus URL/app, `paas-spread`, RPS loop],
+        [*Nginx Router & Autoscaler* \ 1 campus URL/app, physical host placement, RPS loop],
         [*Declarative IaC & Metering* \ `vdc.py` + `site.yml`, app-hours & requests],
       )
     ]
