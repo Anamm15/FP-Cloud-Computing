@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlmodel import Field, Session, SQLModel, create_engine, select
+from sqlmodel import Field, Session, SQLModel, create_engine, select, update
 
 from . import config
 
@@ -152,10 +152,11 @@ class Tunnel(SQLModel, table=True):
 
 
 DEFAULT_FLAVORS = [
-    Flavor(name="tiny", vcpus=1, mem_mb=256, disk_gb=2, price_per_hour=0.005),
-    Flavor(name="small", vcpus=1, mem_mb=512, disk_gb=5, price_per_hour=0.01),
-    Flavor(name="medium", vcpus=2, mem_mb=1024, disk_gb=10, price_per_hour=0.02),
+    Flavor(name="tiny", vcpus=1, mem_mb=256, disk_gb=2, price_per_hour=5),
+    Flavor(name="small", vcpus=1, mem_mb=512, disk_gb=5, price_per_hour=10),
+    Flavor(name="medium", vcpus=2, mem_mb=1024, disk_gb=10, price_per_hour=20),
 ]
+LEGACY_FLAVOR_PRICES = {"tiny": 0.005, "small": 0.01, "medium": 0.02}
 
 
 def _add_missing_columns():
@@ -187,7 +188,19 @@ def init_db():
     with Session(engine) as s:
         if not s.exec(select(Flavor)).first():           # seed flavors once
             s.add_all([Flavor(**f.model_dump()) for f in DEFAULT_FLAVORS])
-            s.commit()
+        else:
+            # Update rows that still match the original seed, including its hardware specs.
+            for flavor in DEFAULT_FLAVORS:
+                s.exec(
+                    update(Flavor).where(
+                        Flavor.name == flavor.name,
+                        Flavor.vcpus == flavor.vcpus,
+                        Flavor.mem_mb == flavor.mem_mb,
+                        Flavor.disk_gb == flavor.disk_gb,
+                        Flavor.price_per_hour == LEGACY_FLAVOR_PRICES[flavor.name],
+                    ).values(price_per_hour=flavor.price_per_hour)
+                )
+        s.commit()
 
 
 def get_session():

@@ -14,13 +14,5 @@
     "user": "debian",
     "mem": 1024,
     "disk": "10G"
-  },
-  {
-    "name": "ubuntu-2404",
-    "url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
-    "type": "cloud-init",
-    "user": "ubuntu",
-    "mem": 2048,
-    "disk": "10G"
   }
 ]

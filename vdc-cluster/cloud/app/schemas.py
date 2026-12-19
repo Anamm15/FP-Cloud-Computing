@@ -190,6 +190,7 @@ class TunnelIn(BaseModel):
 class TunnelOut(BaseModel):
     id: str
     vm: str
+    tenant: Optional[str] = None
     protocol: str
     port: int
     url: str
@@ -435,6 +436,7 @@ class UsageLine(BaseModel):
     vm: str
     flavor: str
     vm_hours: float
+    minutes: int
     vcpu_hours: float
     ram_gb_hours: float
     cost: float

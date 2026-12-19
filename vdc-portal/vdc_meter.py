@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""vdc-meter: extra billing metrics for vdc-cluster, as an add-on that gets its data from the
-cloud API. The kit's own metering (VM running hours at the machine type's price) stays as it is;
-this meters whatever metrics.json defines, prices them, and keeps them in its own database.
+"""vdc-meter: extra billing metrics for vdc-cluster, using the service catalog for VM-based
+measurements and metrics.json for IDR rates. The Cloud API meters VM running hours separately.
+The portal combines both sources of usage.
 
     python3 vdc_meter.py                 sample every interval_minutes, forever
     python3 vdc_meter.py --once          one round (for cron or a systemd timer)
@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+VM_CATALOG = Path(HERE).parent / "services" / "catalog" / "flavors.json"
 CURRENCY = "IDR"
 HOURS_PER_MONTH = 730
 SOURCES = ("vm", "tunnels", "tenant", "command")
@@ -62,6 +63,10 @@ def load_config(path):
     cfg.setdefault("interval_minutes", 5)
     db = cfg.get("db", "state/meter-idr.db")
     cfg["db"] = db if os.path.isabs(db) else os.path.join(base, db)
+    cfg["vm_flavors"] = (
+        {flavor["name"]: flavor for flavor in json.loads(VM_CATALOG.read_text(encoding="utf-8"))}
+        if VM_CATALOG.is_file() else None
+    )
     names = set()
     for m in cfg.get("metrics", []):
         n = m.get("name", "")
@@ -105,6 +110,8 @@ def public_metrics(cfg):
     for m in cfg.get("metrics", []):
         if m.get("enabled", True):
             d = {k: m[k] for k in keep if k in m}
+            if m["source"] == "tunnels" and m.get("protocol"):
+                d["protocol"] = m["protocol"]
             if m["source"] not in ("vm", "tenant"):
                 d.pop("when", None)                      # only vm and tenant sources look at power state
             out.append(d)
@@ -147,18 +154,16 @@ class Api:
 
 
 # ------------------------------------------------------------------------------------ measuring
-def snapshot(api):
-    """everything the built-in sources need, from four API calls"""
-    flavors = {f["name"]: f for f in api.get("/provider/flavors")}
+def snapshot(api, catalog):
+    """VM usage scoped to the catalog, with owners of older VMs for tunnel compatibility."""
+    flavors = catalog if catalog is not None else {f["name"]: f for f in api.get("/provider/flavors")}
     vms = api.get("/provider/vms?state=true")
     tenants = api.get("/provider/tenants")
-    tunnels = api.get("/provider/tunnels")
-    for v in vms:
-        f = flavors.get(v["flavor"], {})
-        v["disk_gb"] = f.get("disk_gb", 0)
-        v["mem_gb"] = v["mem_mb"] / 1024
-        v["count"] = 1
-    return dict(vms=vms, tenants=tenants, tunnels=tunnels)
+    eligible = [
+        dict(v, disk_gb=flavors.get(v["flavor"], {}).get("disk_gb", 0), mem_gb=v["mem_mb"] / 1024, count=1)
+        for v in vms if catalog is None or v["flavor"] in catalog
+    ]
+    return dict(vms=eligible, tenants=tenants, owners={v["name"]: v["tenant"] for v in vms})
 
 
 def vm_selected(v, when):
@@ -175,12 +180,15 @@ def measure(m, snap, api, cfg, log=print):
         val = m.get("value", "count")
         out = [(v["tenant"], v["name"], float(v[val])) for v in snap["vms"] if vm_selected(v, m["when"])]
     elif src == "tunnels":
-        owner = {v["name"]: v["tenant"] for v in snap["vms"]}
         n = defaultdict(int)
-        for t in snap["tunnels"]:
+        for t in api.get("/provider/tunnels"):
             if m.get("protocol") and t["protocol"] != m["protocol"]:
                 continue
-            n[(owner.get(t["vm"], "?"), t["vm"])] += 1
+            tenant = t.get("tenant") or snap["owners"].get(t["vm"])
+            if not tenant:
+                log(f"{iso(utcnow())} metric {m['name']}: missing tenant for tunnel {t['id']}")
+                continue
+            n[(tenant, t["vm"])] += 1
         out = [(t, v, float(c)) for (t, v), c in n.items()]
     elif src == "tenant":
         val = m.get("value", "count")
@@ -288,7 +296,7 @@ def priced_rows(measurements, minutes, db, save):
 
 def sample_once(cfg, api, save=True, log=print):
     minutes = float(cfg["interval_minutes"])
-    snap = snapshot(api)
+    snap = snapshot(api, cfg.get("vm_flavors"))
     measurements = []
     for m in cfg.get("metrics", []):
         if not m.get("enabled", True):
@@ -328,7 +336,7 @@ def report(cfg, since=None, until=None, tenant=None):
     until = parse_time(until) or (utcnow() + timedelta(seconds=1))   # rounds are stamped to the second
     since = parse_time(since) or (until - timedelta(days=30))
     out = dict(currency=CURRENCY, since=iso(since), until=iso(until), lines=[], metrics=[], days=[], total_cost=0.0,
-               rate_per_hour=0.0)
+               rate_per_hour=0.0, last_sample_at=None)
     if not os.path.exists(cfg["db"]):
         return out
     c = connect(cfg["db"])
@@ -349,8 +357,10 @@ def report(cfg, since=None, until=None, tenant=None):
         mt["cost"] += cost
         days[ts[:10]] += cost
     # the rate now: what the newest round in the period cost per hour (gauges only)
-    last = c.execute("select id, minutes from round where ts >= ? and ts < ? order by ts desc limit 1", args[:2]).fetchone()
+    last = c.execute("select id, minutes, ts from round where ts >= ? and ts < ? order by ts desc, id desc limit 1",
+                     args[:2]).fetchone()
     if last:
+        out["last_sample_at"] = last[2]
         q2 = "select coalesce(sum(cost), 0) from sample where round_id = ? and kind = 'gauge'"
         a2 = [last[0]]
         if tenant:
@@ -359,7 +369,8 @@ def report(cfg, since=None, until=None, tenant=None):
         out["rate_per_hour"] = round(c.execute(q2, a2).fetchone()[0] / (last[1] / 60), 6)
     c.close()
     r4 = lambda d: {**d, "quantity": round(d["quantity"], 4), "cost": round(d["cost"], 4)}
-    out["lines"] = [r4(v) for _, v in sorted(lines.items())]
+    out["lines"] = [dict(r4(v), unit_price=round(v["cost"] / v["quantity"], 6) if v["quantity"] else None)
+                    for _, v in sorted(lines.items())]
     out["metrics"] = [r4(v) for _, v in sorted(metrics.items())]
     out["days"] = [dict(date=k, cost=round(v, 4)) for k, v in sorted(days.items())]
     out["total_cost"] = round(sum(v["cost"] for v in lines.values()), 4)

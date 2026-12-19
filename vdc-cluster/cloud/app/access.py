@@ -180,10 +180,12 @@ def _how(t: Tunnel, user: str) -> str:
 
 def tunnel_out(s: Session, t: Tunnel) -> TunnelOut:
     v = s.get(Vm, t.vm)
+    tenant = s.get(Tenant, t.tenant_id)
     users = {}
     if t.protocol == "ssh":
         users = {i["name"]: i["user"] for i in hub_call(hub_images.list)}
-    return TunnelOut(id=t.id, vm=t.vm, protocol=t.protocol, port=t.port, url=t.url, expires=t.expires,
+    return TunnelOut(id=t.id, vm=t.vm, tenant=tenant.name if tenant else None,
+                     protocol=t.protocol, port=t.port, url=t.url, expires=t.expires,
                      how=_how(t, users.get(v.image if v else "", "root")))
 
 

@@ -6,10 +6,29 @@ uses `container-flavors.json`, `container-images.json`, and `container-host.json
 ## Run the Container API and portal
 
 The Cloud API must be running on the lab PC with the VM catalog applied. The container service
-uses a `lab-standard` VM with `alpine-322` for each new host. It keeps 256 MB for the host and
-can create up to two hosts per tenant within the tenant's VM quota. A tenant needs at least
-2 GB of free VM RAM quota, 2 vCPUs, 20 GB disk, and a VM slot for a new host. Developer and
-Project can fit a fresh host. The current Student plan has 1536 MB of total VM RAM.
+uses a `lab-container` VM with `alpine-322` for each new host. Each host needs 1536 MiB of
+RAM, 2 vCPUs, 15 GB of disk, and one VM slot. The service reserves 256 MiB for Alpine and
+Docker, leaving 1280 MiB for containers. That fits a `ctr-large` database and a `ctr-basic`
+container together. The service allows up to four hosts per tenant, subject to tenant quota
+and cluster capacity. With no other VMs, Student has quota for one host, Developer for two,
+and Project for three.
+
+On an existing deployment, run `./services/catalog/apply.sh` with a provider token to register
+`lab-container`, then restart the catalog launcher so it uses the new default for new hosts.
+
+| VM flavor | vCPU | RAM (MiB) | Disk (GB) | Typical use |
+| --- | ---: | ---: | ---: | --- |
+| `lab-micro` | 1 | 512 | 5 | Alpine utilities and lightweight VM labs |
+| `lab-basic` | 1 | 1024 | 10 | Debian cloud guests and general VM labs |
+| `lab-container` | 2 | 1536 | 15 | Default Alpine Docker host |
+| `lab-standard` | 2 | 2048 | 20 | VM workloads that need more RAM and disk |
+
+| Container flavor | vCPU limit | RAM (MiB) | Typical use |
+| --- | ---: | ---: | --- |
+| `ctr-micro` | 0.25 | 128 | Nginx and lightweight test containers |
+| `ctr-basic` | 0.5 | 256 | HTTP servers and small caches |
+| `ctr-standard` | 0.75 | 512 | Python and Node runtimes |
+| `ctr-large` | 1 | 1024 | PostgreSQL and other memory-heavy containers |
 
 Run these commands from the repository root, in separate terminals:
 
@@ -70,9 +89,11 @@ For container-host scale-down, tenant onboarding, and spoke maintenance, see the
 
 | Usage | What the meter counts | Rate in this repository |
 | --- | --- | --- |
-| VM-hour | A VM observed running by the Cloud API meter | `lab-micro` Rp50, `lab-basic` Rp75, and `lab-standard` Rp150. Check the deployed `price_per_hour` values with `GET /provider/flavors`. |
+| VM-hour | A VM with a catalog flavor observed running by the Cloud API meter | `lab-micro` Rp50, `lab-basic` Rp75, `lab-container` Rp110, and `lab-standard` Rp150. The meter reads the IDR rates from `flavors.json`. |
 | Container vCPU-hour | The configured CPU limit of each managed container observed running in Docker | Rp25 per allocated vCPU-hour. This is a service fee equal to one third of `lab-standard`'s Rp150 ÷ 2 vCPUs. The host VM's running hours appear separately. The rate is close to the Rp26 per vCPU-hour CPU component in the [PAAS.ID Standard tier](https://www.paas.id/pricing). |
 | Tunnel-hour | Each open Cloudflare tunnel observed through `GET /provider/tunnels` | Rp10 per tunnel-hour, 20% of `lab-micro`'s hourly price. This covers the VDC tunnel service. [Cloudflare Quick Tunnels](https://developers.cloudflare.com/workers/wrangler/commands/tunnel/#tunnel-quick-start) are free. |
+| GB-month | Allocated VM disk, including when the VM is stopped, prorated over 730 hours | Rp100 per GB-month. |
+| Tenant-hour | Each tenant with internet access enabled | Rp2 per tenant-hour. |
 
 ### Run the meters
 
@@ -93,17 +114,23 @@ Run the last two commands in separate terminals or as supervised services. Use o
 meter. The VM meter and the portal meter both sample every five minutes by default. With fixed
 interval sampling, brief activity between two observations can be missed, and a repeated run can
 count the same time twice. The portal's `disk` and `internet` metrics are also enabled by default;
-disable them in the validation config if the test invoice should include only the three rows above.
+disable them in the validation config if the test invoice should include only VM, container, and tunnel charges.
 
 For the switch to IDR, the portal and meter both read `vdc-portal/state/meter-idr.db` by default
 when using `metrics.json`. If a deployment uses a custom config, copy over the new rates and use
 a fresh database path before restarting the portal and meter. Keep the previous database for
 historical records. New IDR reports start at the first sample in the new database.
 
+New VM compute and allocated disk samples in a catalog deployment cover the flavors listed in
+`flavors.json`. Container CPU and tunnel usage are metered separately, including on hosts with
+older VM types. Existing usage keeps its recorded charge. Restart the portal and add-on meter
+after changing `metrics.json` so both read the same rates. The Cloud API VM sampler reads the
+catalog each round.
+
 ### Review the invoice
 
 Multiply each quantity by its unit rate and add the line amounts. A running hour of `ctr-micro`
-costs Rp6.25, `ctr-basic` costs Rp12.50, and `ctr-standard` and `ctr-large` each cost Rp25. The portal
+costs Rp6.25, `ctr-basic` costs Rp12.50, `ctr-standard` costs Rp18.75, and `ctr-large` costs Rp25. The portal
 displays amounts in rupiah and includes `IDR` in billing CSV exports. Register numeric rates
 already denominated in rupiah with both the Cloud API and the add-on meter.
 
@@ -130,7 +157,7 @@ and host port return the Nginx welcome page from the tenant network or the lab P
 Use a fresh Developer or Project test tenant `tenant-b` on a test cluster. Run a `lab-basic` VM
 named `b1` with a harmless test HTTP page and open one public HTTP tunnel to it using the
 [Phase 4 tunnel guide](../../README.md#42-akses-web-publik-dengan-cloudflare-quick-tunnel). Run one container
-named `web` with flavor `ctr-basic` on its automatically created `lab-standard` host. Make sure the
+named `web` with flavor `ctr-basic` on its automatically created `lab-container` host. Make sure the
 VMs and container are running and the tunnel is open. Keep the same resources active for six
 five-minute samples of each meter within the same UTC month.
 
@@ -183,12 +210,12 @@ the CLI amounts below. The CSV export should have `IDR` in the `currency` column
 | Resource | Quantity after six samples | Cost (IDR) |
 | --- | ---: | ---: |
 | `b1` (`lab-basic`) | 0.5 VM-hour | 37.50 |
-| Container host (`lab-standard`) | 0.5 VM-hour | 75.00 |
+| Container host (`lab-container`) | 0.5 VM-hour | 55.00 |
 | `ctr:web` (`ctr-basic`) | 0.25 vCPU-hour | 6.25 |
 | One public tunnel to `b1` | 0.5 tunnel-hour | 5.00 |
-| VM subtotal | | 112.50 |
+| VM subtotal | | 92.50 |
 | Add-on subtotal | | 11.25 |
-| Portal total | | 123.75 |
+| Portal total | | 103.75 |
 
 Finally, stop the container and close the tunnel. A subsequent `--check --tenant tenant-b` should
 show no meter rows and `0.000000 IDR` for that round. Confirm that the stored add-on subtotal stays

@@ -14,6 +14,13 @@
     "price_per_hour": 75
   },
   {
+    "name": "lab-container",
+    "vcpus": 2,
+    "mem_mb": 1536,
+    "disk_gb": 15,
+    "price_per_hour": 110
+  },
+  {
     "name": "lab-standard",
     "vcpus": 2,
     "mem_mb": 2048,

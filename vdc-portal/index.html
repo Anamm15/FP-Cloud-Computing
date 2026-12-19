@@ -350,6 +350,7 @@ async function serviceCatalog() {
 function catalogChoices(entries, available) {
   return entries ? entries.map(entry => available.find(item => item.name === entry.name)).filter(Boolean) : available;
 }
+const vmPrices = (catalog, registered) => new Map((catalog?.flavors || registered).map(f => [f.name, f.price_per_hour]));
 function usageQ({since, tenant} = {}) {
   const q = [];
   if (since) q.push("since=" + enc(since));
@@ -376,7 +377,9 @@ async function usage({since, until, tenant} = {}) {
   if (until && T(until) < Date.now()) {
     const b = await usageSince(until, tenant), bm = new Map(b.lines.map(l => [l.tenant + "|" + l.vm, l]));
     lines = lines.map(l => { const x = bm.get(l.tenant + "|" + l.vm); if (!x) return l;
-      return {...l, vm_hours: R2(l.vm_hours - x.vm_hours, 2), vcpu_hours: R2(l.vcpu_hours - x.vcpu_hours, 2),
+      const minutes = l.minutes == null || x.minutes == null ? null : l.minutes - x.minutes;
+      return {...l, minutes, vm_hours: minutes == null ? R2(l.vm_hours - x.vm_hours, 2) : R2(minutes / 60, 2),
+              vcpu_hours: R2(l.vcpu_hours - x.vcpu_hours, 2),
               ram_gb_hours: R2(l.ram_gb_hours - x.ram_gb_hours, 2), cost: R2(l.cost - x.cost, 4)}; })
       .filter(l => l.vm_hours > 0.004 || l.cost > 0.00004);
   }
@@ -392,21 +395,20 @@ async function addonDefs() {
   return S.addon;
 }
 async function addonUsage({since, until, tenant} = {}) {
-  if (!await addonDefs()) return null;
   const q = [];
   if (since) q.push("since=" + enc(since));
   if (until) q.push("until=" + enc(until));
   if (tenant && !isCons()) q.push("tenant=" + enc(tenant));
-  return api("/addon/usage" + (q.length ? "?" + q.join("&") : ""));
+  try { return await api("/addon/usage" + (q.length ? "?" + q.join("&") : "")); }
+  catch (e) { if (e.status === 404) return null; throw e; }
 }
 const addonOk = a => a && !failed(a) ? a : null;               // the report, or null (none or failed)
 const addonCost = a => addonOk(a) ? a.total_cost : 0;
 const vmLabel = vm => vm === "-" ? "(tenant-wide)" : vm;
-// the rate of an add-on line: its configured price when the amounts agree with it, else what was charged
+// Invoices use the effective rate from stored samples, including after a price change.
 function addonRate(l) {
-  if (!l.quantity) return "—";
-  const d = S.addon && S.addon.metrics.find(m => m.metric === l.metric || m.name === l.metric), r = l.cost / l.quantity;
-  return `${rate(d && Math.abs(d.price - r) <= Math.max(d.price * 0.01, 0.00005) ? d.price : r)} / ${l.unit}`;
+  const price = l.unit_price ?? (l.quantity ? l.cost / l.quantity : null);
+  return price == null ? "—" : `${rate(price)} / ${l.unit}`;
 }
 // add the add-on's cost per day into a cost series (its buckets are a day or a week long)
 function withAddonDays(series, a) {
@@ -822,10 +824,12 @@ ACT["vm-console"] = async d => {
 
 async function vmList(_, q) {
   const tenantF = q.tenant || "";
-  const [vms] = await Promise.all([api(P.vms() + "?state=true" + (isProv() && tenantF ? "&tenant=" + enc(tenantF) : "")), flavors()]);
+  const [vms, fl, catalog] = await Promise.all([
+    api(P.vms() + "?state=true" + (isProv() && tenantF ? "&tenant=" + enc(tenantF) : "")), flavors(), soft(serviceCatalog())]);
+  const prices = vmPrices(catalog, fl);
   const tenants = isProv() ? await soft(api("/provider/tenants")) : [];
   const running = vms.filter(v => vmState(v) === "running");
-  const rateNow = sum(running, v => (flavorOf(v.flavor) || {}).price_per_hour);
+  const rateNow = sum(running, v => prices.get(v.flavor));
   const cols = [
     {h: "Status", f: v => st(vmState(v))},
     {h: "Name", f: v => html`<a href="#/vms/${enc(v.name)}"><b>${v.name}</b></a>${v.error ? html`<div class="small" style="color:var(--err)">${v.error}</div>` : ""}`},
@@ -835,7 +839,7 @@ async function vmList(_, q) {
     {h: "Internal IP", f: v => html`<span class="mono">${v.ip || "—"}</span>`},
     isProv() && {h: "Node", f: v => v.node || "—"},
     {h: "Connect", f: v => v.ssh ? copyLine(v.ssh) : html`<span class="muted">—</span>`},
-    {h: "Cost / h", cls: "right", f: v => flavorOf(v.flavor) ? rate(flavorOf(v.flavor).price_per_hour) : "—"},
+    {h: "Cost / h", cls: "right", f: v => prices.has(v.flavor) ? rate(prices.get(v.flavor)) : "—"},
     {h: "", cls: "act", f: v => vmActions(v)},
   ].filter(Boolean);
   const tools = html`${isProv() ? html`<select class="inp" style="width:auto;height:32px" data-change="vm-tenant-filter">
@@ -848,11 +852,12 @@ async function vmList(_, q) {
 ACT["vm-tenant-filter"] = (d, el) => { location.hash = "#/vms" + (el.value ? "?tenant=" + enc(el.value) : ""); };
 
 async function vmDetail({name}) {
-  await flavors();
+  const [fl, catalog] = await Promise.all([flavors(), soft(serviceCatalog())]);
   let v;
   if (isProv()) { v = (await api("/provider/vms?state=true")).find(x => x.name === name); if (!v) throw new Error(`no VM ${name}`); }
   else v = await api(`/tenant/vms/${enc(name)}`);
   const f = flavorOf(v.flavor);
+  const price = vmPrices(catalog, fl).get(v.flavor);
   const [jobs, cost, tunnels, ad] = await Promise.all([
     soft(api(P.jobs() + "?limit=200")), soft(api(usageQ({since: monthRange(0).since, tenant: v.tenant}))), soft(api(P.tunnels())),
     soft(addonUsage({since: monthRange(0).since, tenant: v.tenant}))]);
@@ -888,7 +893,8 @@ async function vmDetail({name}) {
         <div class="stat">${money((line ? line.cost : 0) + sum(vmExtra, l => l.cost))}</div><div class="muted small">${line ? `${num(line.vm_hours)} running hours, ${money(line.cost)}` : "no running hours metered yet"}</div>
         ${vmExtra.map(l => html`<div class="qrow small" style="margin-top:4px"><span>${l.label} (${num(l.quantity, 3)} ${l.unit})</span><span>${money(l.cost, 4)}</span></div>`)}
         <hr style="border:0;border-top:1px solid var(--line2);margin:14px 0">
-        ${kv([["Rate", f ? `${rate(f.price_per_hour)} / hour` : "—"], ["Per month", f ? `≈ ${money(f.price_per_hour * HOURS_PER_MONTH)} (730 h)` : "—"]])}
+        ${kv([["Rate", price == null ? "—" : `${rate(price)} / hour`],
+          ["Per month", price == null ? "—" : `≈ ${money(price * HOURS_PER_MONTH)} (730 h)`]])}
         <p class="small muted">Only running hours are charged; a stopped VM costs nothing.</p></div>
       <div class="card p0"><div class="ch"><h2>Recent operations</h2></div>
         ${table([{h: "", f: j => st(j.state)}, {h: "Operation", f: j => j.kind}, {h: "When", f: j => ago(j.created)}], myJobs, {empty: "No operations."})}</div>
@@ -914,7 +920,8 @@ async function vmCreate() {
     api("/tenant/me"), api("/tenant/images"), flavors(true), soft(api("/tenant/network")), serviceCatalog(),
   ]);
   const imgs = catalogChoices(catalog?.images, images);
-  const fl = catalogChoices(catalog?.flavors, types);
+  const prices = vmPrices(catalog, types);
+  const fl = catalogChoices(catalog?.flavors, types).map(f => ({...f, price_per_hour: prices.get(f.name)}));
   const nextFree = failed(net) ? "" : (net.allocations.find(a => a.next_free) || {}).ip || "";
   const q = me.quota, u = me.usage;
   S.create = {me, imgs, fl};
@@ -1014,7 +1021,8 @@ async function dashConsumer() {
     soft(api(usageQ({since: mtd.since}))), flavors(), soft(api("/tenant/jobs?limit=6")), soft(addonUsage({since: mtd.since})), soft(serviceCatalog())]);
   const q = me.quota, u = me.usage, A = addonOk(ad);
   const running = failed(vms) ? [] : vms.filter(v => vmState(v) === "running");
-  const rateNow = sum(running, v => (flavorOf(v.flavor) || {}).price_per_hour) + (A ? A.rate_per_hour : 0);
+  const prices = vmPrices(catalog, fl);
+  const rateNow = sum(running, v => prices.get(v.flavor)) + (A ? A.rate_per_hour : 0);
   const cost = (failed(use) ? 0 : use.total_cost) + addonCost(A), forecast = cost + rateNow * hoursLeftInMonth();
   return html`${pageHead(`Welcome, ${S.me.username}`, html`${btn("Create instance", "go", {icon: "add", data: {href: "#/vms/new"}})}`, html`Tenant ${me.display_name || me.name}`)}
   <div class="grid">
@@ -1168,14 +1176,16 @@ async function consolesPage() {
 ACT["console-close"] = async d => { await api(`/tenant/consoles/${enc(d.id)}`, {method: "DELETE"}); toast("Console closed"); route(true); };
 
 async function tunnelsPage() {
-  const ts = await api(P.tunnels());
-  if (isProv()) { const vms = await soft(api("/provider/vms")); if (!failed(vms)) { const o = Object.fromEntries(vms.map(v => [v.name, v.tenant])); ts.forEach(t => t.tenant = o[t.vm]); } }
+  const [ts, defs] = await Promise.all([api(P.tunnels()), addonDefs()]);
+  const prices = defs?.metrics.filter(m => m.source === "tunnels" && m.unit === "tunnel-hour") || [];
+  if (isProv() && ts.some(t => !t.tenant)) { const vms = await soft(api("/provider/vms")); if (!failed(vms)) { const o = Object.fromEntries(vms.map(v => [v.name, v.tenant])); ts.forEach(t => t.tenant ||= o[t.vm]); } }
   const me = isCons() ? await api("/tenant/me") : null;
   return html`${pageHead("Tunnels", isCons() ? btn("Publish a port", "tunnel-new", {icon: "add", disabled: me.usage.tunnels >= me.quota.max_tunnels}) : "", "Access")}
     ${note(html`A tunnel publishes one port of a VM on the internet through a Cloudflare quick tunnel (<code>https://…trycloudflare.com</code>).
       ${me ? html` In use: ${me.usage.tunnels} of ${me.quota.max_tunnels}.` : ""} Tunnels close when they expire.`)}
     ${tcard("", "", table([isProv() && {h: "Tenant", f: t => t.tenant || "—"}, {h: "VM", f: t => html`<a href="#/vms/${enc(t.vm)}">${t.vm}</a>`}, {h: "Protocol", f: t => `${t.protocol} :${t.port}`},
       {h: "Public address", f: t => copyLine(t.url)}, {h: "How", f: t => html`<span class="small muted">${t.how}</span>`}, {h: "Expires", f: t => until(t.expires)},
+      prices.length && {h: "Rate / hour", cls: "right", f: t => rate(sum(prices.filter(m => !m.protocol || m.protocol === t.protocol), m => m.price))},
       {h: "", cls: "act", f: t => ibtn("close", "tunnel-close", "Close tunnel", {id: t.id})}].filter(Boolean), ts, {empty: "No open tunnels."}))}`;
 }
 ACT["tunnel-new"] = async d => {
@@ -1231,13 +1241,13 @@ function flavorCols(edit) {
 async function flavorsPage() {
   const [fl, defs] = await Promise.all([flavors(true), addonDefs()]);
   return html`${pageHead("Machine types", btn("New machine type", "flavor-edit", {icon: "add"}), "Compute · pricing and rating")}
-    ${note("A machine type (flavor) is the size of a VM and its price per running hour. Changing a price affects metering from the next sample on; past usage keeps its price.")}
+    ${note("The service catalog defines billable VM types and IDR rates. Standalone Cloud API deployments use the rates registered here.")}
     ${tcard("", "", table(flavorCols(true), fl))}
     ${defs ? html`${addonPriceTable(defs)}${note(html`Metered by the add-on meter (<code>vdc_meter.py</code>) every ${defs.interval_minutes} min.
       Its metrics and prices are set in <code>metrics.json</code>; a change applies from the meter's next start, and past samples keep their price.`)}` : ""}`;
 }
 ACT["flavor-edit"] = async d => {
-  const f = d.name ? (await flavors()).find(x => x.name === d.name) : {name: "", vcpus: 1, mem_mb: 512, disk_gb: 5, price_per_hour: 0.01};
+  const f = d.name ? (await flavors()).find(x => x.name === d.name) : {name: "", vcpus: 1, mem_mb: 512, disk_gb: 5, price_per_hour: 10};
   if (await modal({title: d.name ? `Edit ${d.name}` : "New machine type", body: html`
     <div class="f"><label>Name</label><input type="text" name="name" value="${f.name}" ${d.name ? "readonly" : ""} required></div>
     <div class="f row"><div><label class="flabel">vCPUs</label><input class="inp" type="number" name="vcpus" min="1" max="64" value="${f.vcpus}"></div>
@@ -1611,10 +1621,12 @@ ACT.budget = async () => {
 
 async function runRate(tenant) {      // cost per hour of the VMs running now (provider and consumer know the prices)
   if (role() === "auditor") return null;
-  const [vms] = await Promise.all([soft(api(P.vms() + "?state=true" + (tenant && isProv() ? "&tenant=" + enc(tenant) : ""))), flavors()]);
+  const [vms, fl, catalog] = await Promise.all([
+    soft(api(P.vms() + "?state=true" + (tenant && isProv() ? "&tenant=" + enc(tenant) : ""))), flavors(), soft(serviceCatalog())]);
   if (failed(vms)) return null;
   const run = vms.filter(v => vmState(v) === "running");
-  return {rate: sum(run, v => (flavorOf(v.flavor) || {}).price_per_hour), running: run.length};
+  const prices = vmPrices(catalog, fl);
+  return {rate: sum(run, v => prices.get(v.flavor)), running: run.length};
 }
 async function billingOverview(_, q) {
   const tenant = isCons() ? null : q.tenant || "";
@@ -1670,7 +1682,8 @@ async function billingReports(_, q) {
   const A = addonOk(ar), series = withAddonDays(series0, ar);
   const ag = {};                                           // add-on lines grouped like the VM lines
   (A ? A.lines : []).forEach(l => { const k = by === "vm" ? [l.metric, l.tenant, l.vm] : by === "tenant" ? [l.metric, l.tenant] : [l.metric];
-    const g = ag[k.join("\u0000")] || (ag[k.join("\u0000")] = {metric: l.metric, label: l.label, unit: l.unit, tenant: l.tenant, vm: l.vm, quantity: 0, cost: 0});
+    const g = ag[k.join("\u0000")] || (ag[k.join("\u0000")] = {...l, quantity: 0, cost: 0});
+    if (l.unit_price != null && l.unit_price !== g.unit_price) g.unit_price = null;
     g.quantity += l.quantity; g.cost += l.cost; });
   const arows = Object.values(ag).sort((a, b) => b.cost - a.cost);
   const groups = {};
@@ -1733,24 +1746,39 @@ async function invoicesPage(_, q) {
     ${tcard("", "", table([{h: "Invoice", f: x => html`<a href="#/billing/invoices/${x.m.key}${!isCons() && tenant ? "?tenant=" + enc(tenant) : ""}"><b>${invNo(tenant, x.m.key)}</b></a>`},
       {h: "Period", f: x => x.m.label}, {h: "Status", f: x => x.i === 0 ? pill("open (month running)", "warn") : pill("closed", "ok")},
       {h: "VM hours", cls: "right", f: x => failed(x.r) ? "—" : num(sum(x.r.lines, l => l.vm_hours))},
-      {h: "Amount", cls: "right", f: x => failed(x.r) ? html`<span class="small" style="color:var(--err)">${x.r.__error}</span>` : html`<b>${money(x.r.total_cost + addonCost(x.a))}</b>`}],
+      {h: "Container vCPU-hours", cls: "right", f: x => invoiceMetricQuantity(x.a, "container-vcpu")},
+      {h: "Tunnel-hours", cls: "right", f: x => invoiceMetricQuantity(x.a, "tunnels")},
+      {h: "Amount", cls: "right", f: x => failed(x.r) || failed(x.a)
+        ? html`<span class="small" style="color:var(--err)">${failed(x.r) ? x.r.__error : "Additional usage unavailable"}</span>`
+        : html`<b>${money(x.r.total_cost + addonCost(x.a))}</b>`}],
       months.map((m, i) => ({m, i, r: totals[i], a: extra[i]}))))}`;
+}
+function invoiceMetricQuantity(report, name) {
+  if (!addonOk(report) || report.last_sample_at === null) return "—";
+  return num(report.metrics.find(m => m.metric === name)?.quantity || 0, 4);
+}
+function vmUnitPrice(l) {
+  const price = l.minutes ? l.cost * 60 / l.minutes : l.vm_hours ? l.cost / l.vm_hours : null;
+  return price == null ? null : R2(price, price < 1 ? 4 : 2);
 }
 const invNo = (tenant, key) => `INV-${(tenant || "ALL").toUpperCase()}-${key.replace("-", "")}`;
 async function invoiceView({month}, q) {
   if (!/^\d{4}-\d\d$/.test(month)) throw new Error("bad month " + month);
   const tenant = isCons() ? S.me.tenant : q.tenant || "";
   const m = monthOf(month);
-  const [r, info, fl, ax] = await Promise.all([usage({since: m.since, until: m.until, tenant: tenant || undefined}),
+  const [r, info, ax] = await Promise.all([usage({since: m.since, until: m.until, tenant: tenant || undefined}),
     isCons() ? soft(api("/tenant/me")) : isProv() && tenant ? soft(api(`/provider/tenants/${enc(tenant)}`)) : null,
-    role() === "auditor" ? null : soft(flavors()), soft(addonUsage({since: m.since, until: m.until, tenant: tenant || undefined}))]);
+    soft(addonUsage({since: m.since, until: m.until, tenant: tenant || undefined}))]);
   const A = addonOk(ax), alines = A ? [...A.lines].sort((a, b) => a.tenant.localeCompare(b.tenant) || a.label.localeCompare(b.label) || a.vm.localeCompare(b.vm)) : [];
   const lines = [...r.lines].sort((a, b) => a.tenant.localeCompare(b.tenant) || a.vm.localeCompare(b.vm));
   const open = monthRange(0).key === month;
   const ti = info && !failed(info) ? info : null;
-  return html`${pageHead("Invoice " + invNo(tenant, month), html`${btn("Print / PDF", "print", {icon: "print"})}${btn("CSV", "csv-inv", {icon: "download", cls: "flat", data: {month, tenant}})}`,
+  return html`${pageHead("Invoice " + invNo(tenant, month), failed(ax) ? "" : html`${btn("Print / PDF", "print", {icon: "print"})}${btn("CSV", "csv-inv", {icon: "download", cls: "flat", data: {month, tenant}})}`,
     html`<a href="#/billing/invoices${!isCons() && tenant ? "?tenant=" + enc(tenant) : ""}">Invoices</a> › ${m.label}`)}
   ${open ? note("This month is still running: the invoice shows usage so far and closes on the first of next month (UTC).", "warn") : ""}
+  ${failed(ax) ? note("Additional usage is unavailable. Only the VM subtotal is shown.", "warn")
+    : ax === null ? note("Additional metering is disabled on this portal.", "warn")
+    : A?.last_sample_at === null ? note("No additional metering samples for this period.") : ""}
   <div class="invoice">
     <div class="ih"><div><div style="display:flex;align-items:center;gap:8px;font-size:20px">${ico("hub")}<b style="font-weight:500">vdc-cluster</b></div>
         <div class="small muted">Virtual Data Center · Cloud provider</div></div>
@@ -1761,13 +1789,12 @@ async function invoiceView({month}, q) {
       <div class="right"><div class="flabel">Billing period</div>${m.label}<div class="small muted">${m.since.slice(0, 10)} – ${new Date(m.end - 1).toISOString().slice(0, 10)} (UTC)</div></div></div>
     ${table([!tenant && {h: "Tenant", f: l => l.tenant}, {h: "VM", f: l => l.vm}, {h: "Machine type", f: l => l.flavor},
       {h: "Hours", cls: "right", f: l => num(l.vm_hours)},
-      {h: "Rate / h", cls: "right", f: l => { const f = fl && !failed(fl) ? fl.find(x => x.name === l.flavor) : null;
-        return f && Math.abs(f.price_per_hour * l.vm_hours - l.cost) < 0.01 ? rate(f.price_per_hour) : l.vm_hours ? rate(l.cost / l.vm_hours) : "—"; }},
+      {h: "Rate / h", cls: "right", f: l => vmUnitPrice(l) == null ? "—" : rate(vmUnitPrice(l))},
       {h: "Amount", cls: "right", f: l => money(l.cost, 4)}].filter(Boolean), lines,
-      {empty: "No metered usage in this period.", foot: [{v: A ? "VM hours" : "Total"}, ...Array(tenant ? 3 : 4).fill({v: ""}), {v: money(r.total_cost), cls: "right"}]})}
+      {empty: "No metered usage in this period.", foot: [{v: A || failed(ax) ? "VM subtotal" : "Total"}, ...Array(tenant ? 3 : 4).fill({v: ""}), {v: money(r.total_cost), cls: "right"}]})}
     ${A ? html`<h3 style="margin-top:24px">Additional metrics</h3>
-      ${table([!tenant && {h: "Tenant", f: l => l.tenant}, {h: "Item", f: l => l.label}, {h: "VM", f: l => vmLabel(l.vm)},
-        {h: "Quantity", cls: "right", f: l => `${num(l.quantity, 3)} ${l.unit}`},
+      ${table([!tenant && {h: "Tenant", f: l => l.tenant}, {h: "Item", f: l => l.label}, {h: "Resource", f: l => vmLabel(l.vm)},
+        {h: "Quantity", cls: "right", f: l => `${num(l.quantity, 4)} ${l.unit}`},
         {h: "Rate", cls: "right", f: l => addonRate(l)},
         {h: "Amount", cls: "right", f: l => money(l.cost, 4)}].filter(Boolean), alines,
         {empty: "Nothing metered by the add-on in this period.", foot: [{v: "Additional metrics"}, ...Array(tenant ? 3 : 4).fill({v: ""}), {v: money(A.total_cost), cls: "right"}]})}
@@ -1778,11 +1805,11 @@ async function invoiceView({month}, q) {
 }
 ACT["csv-inv"] = async d => {
   const m = monthOf(d.month), [r, a] = await Promise.all([usage({since: m.since, until: m.until, tenant: d.tenant || undefined}),
-    soft(addonUsage({since: m.since, until: m.until, tenant: d.tenant || undefined}))]);
-  const rows = [...r.lines.map(l => ({...l, item: "vm hours"})),
-                ...(addonOk(a) ? a.lines.map(l => ({item: l.label, tenant: l.tenant, vm: l.vm, quantity: l.quantity, unit: l.unit, cost: l.cost})) : [])];
+    addonUsage({since: m.since, until: m.until, tenant: d.tenant || undefined})]);
+  const rows = [...r.lines.map(l => ({...l, item: "vm hours", unit_price: vmUnitPrice(l)})),
+                ...(a ? a.lines.map(l => ({item: l.label, tenant: l.tenant, vm: l.vm, quantity: l.quantity, unit: l.unit, unit_price: l.unit_price, cost: l.cost})) : [])];
   ACT.dl({file: `${invNo(d.tenant, d.month)}.csv`, type: "text/csv",
-    text: csv(["item", "tenant", "vm", "flavor", "vm_hours", "vcpu_hours", "ram_gb_hours", "quantity", "unit", "cost", "currency"],
+    text: csv(["item", "tenant", "vm", "flavor", "vm_hours", "vcpu_hours", "ram_gb_hours", "quantity", "unit", "unit_price", "cost", "currency"],
       rows.map(r => ({...r, currency: CURRENCY})))});
 };
 function addonPriceTable(defs) {
@@ -1805,12 +1832,14 @@ async function pricingPage() {
     soft(flavors(true)), soft(api(P.images())), addonDefs(), soft(serviceCatalog()),
   ]);
   const catalog = failed(catalogResult) ? null : catalogResult;
-  const flavorsForPricing = pricingCatalogRows(catalog?.flavors, availableFlavors);
+  const prices = vmPrices(catalog, failed(availableFlavors) ? [] : availableFlavors);
+  const flavorsForPricing = pricingCatalogRows(catalog?.flavors, availableFlavors)
+    .map(f => ({...f, price_per_hour: prices.get(f.name)}));
   const images = pricingCatalogRows(catalog?.images, availableImages);
   const availability = {h: "Availability", f: item => item.availability};
   const containerRate = defs?.metrics.find(metric => metric.name === "container-vcpu" && metric.unit === "vCPU-hour");
   return html`${pageHead("Pricing", "", "Billing")}
-    ${note("VM compute is billed per running hour. Rates for registered machine types reflect the Cloud API. Unregistered types show their catalog rates.")}
+    ${note("VM compute rates are in rupiah per running hour. Availability shows which catalog types are registered with the Cloud API.")}
     ${failed(catalogResult) ? note("The service catalog could not be loaded.", "warn") : ""}
     ${failed(availableFlavors) || failed(availableImages) ? note("Some VM availability could not be verified.", "warn") : ""}
     ${tcard("VM machine types", "", table([...flavorCols(false), availability], flavorsForPricing, {empty: "No VM machine types available."}))}

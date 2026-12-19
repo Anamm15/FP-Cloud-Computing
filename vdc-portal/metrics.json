@@ -6,19 +6,19 @@
     {
       "name": "disk",
       "label": "Disk, allocated",
-      "description": "the machine type's disk, also while the VM is stopped",
+      "description": "allocated catalog VM disk, including stopped VMs",
       "source": "vm",
       "value": "disk_gb",
       "when": "always",
       "kind": "gauge",
       "per": "month",
       "unit": "GB-month",
-      "price": 0.1
+      "price": 100
     },
     {
       "name": "tunnels",
       "label": "Public tunnels",
-      "description": "each open Cloudflare tunnel to a VM",
+      "description": "each open Cloudflare tunnel, billed to its tenant",
       "source": "tunnels",
       "kind": "gauge",
       "per": "hour",
@@ -95,7 +95,7 @@
       "kind": "gauge",
       "per": "hour",
       "unit": "tenant-hour",
-      "price": 0.002
+      "price": 2
     },
     {
       "name": "accounts",

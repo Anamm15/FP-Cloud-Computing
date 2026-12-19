@@ -2,7 +2,7 @@
 
 = Elasticity
 
-*Scaling Rule:* Our PaaS autoscaler polls request rate (RPS) at each application's Nginx router every #fill[N s]. It scales replicas up when RPS exceeds #fill[X req/s] (spreading across distinct physical hosts) and scales down when RPS stays below #fill[Y req/s] for #fill[cooldown s]. When a container host becomes empty, `services/catalog/scale-down.sh` verifies zero Docker containers/volumes and deletes the idle `lab-standard` VM.
+*Scaling Rule:* Our PaaS autoscaler polls request rate (RPS) at each application's Nginx router every #fill[N s]. It scales replicas up when RPS exceeds #fill[X req/s] (spreading across distinct physical hosts) and scales down when RPS stays below #fill[Y req/s] for #fill[cooldown s]. When a container host becomes empty, `services/catalog/scale-down.sh` verifies zero Docker containers/volumes and deletes the idle container-host VM.
 
 #figure(
   kind: image,
@@ -15,6 +15,6 @@
 ) <fig-elasticity>
 
 *What Limited Our Elasticity:*
-- *Spoke RAM:* Each 4 GB spoke leaves `3414 MB` usable after the `512 MB` host reserve, fitting only one `2048 MB` `lab-standard` container host per spoke. #fill[Add observed RAM ceiling during test.]
-- *Container Hosts:* CaaS caps each tenant at `--max-hosts 2` (plus `128 MB` / `0.25 vCPU` per PaaS replica), and cold-booting a new Alpine Docker host adds provisioning latency before new replicas can serve traffic. #fill[Add provisioning time measured.]
+- *Spoke RAM:* Each `lab-container` VM needs `1536 MiB` of spoke RAM in addition to the spoke's `512 MiB` reserve. The VM keeps `256 MiB` for Alpine and Docker and offers `1280 MiB` to containers. #fill[Add observed RAM ceiling during test.]
+- *Container Hosts:* The catalog caps each tenant at four hosts, subject to VM quotas. Each PaaS replica uses `128 MiB` and `0.25 vCPU`, and cold-booting a new Alpine Docker host adds provisioning latency. #fill[Add provisioning time measured.]
 - *The Hub:* All campus port forwarding, Geneve routing, and tenant NAT pass through `<hub>` (`2 vCPU`, `2048 MB` RAM) and WireGuard/underlay links. #fill[Add hub CPU/network bottleneck observed.]

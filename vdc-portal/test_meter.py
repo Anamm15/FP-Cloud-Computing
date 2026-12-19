@@ -10,15 +10,16 @@ USERS = {"meter": ("meter-pass-1", {"username": "meter", "role": "provider", "te
          "alice": ("alice-pass-1", {"username": "alice", "role": "consumer", "tenant": "tenant-a"}),
          "tari": ("tari-pass-1", {"username": "tari", "role": "auditor", "tenant": None})}
 DATA = {
-    "/provider/flavors": [{"name": "tiny", "vcpus": 1, "mem_mb": 256, "disk_gb": 2, "price_per_hour": 0.005},
-                          {"name": "small", "vcpus": 1, "mem_mb": 512, "disk_gb": 5, "price_per_hour": 0.01}],
+    "/provider/flavors": [{"name": "tiny", "vcpus": 1, "mem_mb": 256, "disk_gb": 2, "price_per_hour": 5}],
     "/provider/vms?state=true": [
-        {"name": "a1", "tenant": "tenant-a", "flavor": "small", "vcpus": 1, "mem_mb": 512, "status": "active", "state": "running"},
-        {"name": "a2", "tenant": "tenant-a", "flavor": "tiny", "vcpus": 1, "mem_mb": 256, "status": "active", "state": "shut off"},
-        {"name": "a3", "tenant": "tenant-a", "flavor": "tiny", "vcpus": 1, "mem_mb": 256, "status": "creating", "state": None},
-        {"name": "b1", "tenant": "tenant-b", "flavor": "small", "vcpus": 1, "mem_mb": 512, "status": "active", "state": "running"}],
+        {"name": "a1", "tenant": "tenant-a", "flavor": "lab-micro", "vcpus": 1, "mem_mb": 512, "status": "active", "state": "running"},
+        {"name": "a2", "tenant": "tenant-a", "flavor": "lab-basic", "vcpus": 1, "mem_mb": 1024, "status": "active", "state": "shut off"},
+        {"name": "a3", "tenant": "tenant-a", "flavor": "lab-standard", "vcpus": 2, "mem_mb": 2048, "status": "creating", "state": None},
+        {"name": "a4", "tenant": "tenant-a", "flavor": "tiny", "vcpus": 1, "mem_mb": 256, "status": "active", "state": "running"},
+        {"name": "b1", "tenant": "tenant-b", "flavor": "lab-container", "vcpus": 2, "mem_mb": 1536, "status": "active", "state": "running"}],
     "/provider/tenants": [{"name": "tenant-a", "internet": True}, {"name": "tenant-b", "internet": False}],
-    "/provider/tunnels": [{"id": "t1", "vm": "a1", "protocol": "http"}, {"id": "t2", "vm": "a1", "protocol": "ssh"},
+    "/provider/tunnels": [{"id": "t1", "vm": "a1", "protocol": "http", "tenant": "tenant-a"},
+                          {"id": "t2", "vm": "a1", "protocol": "ssh", "tenant": "tenant-a"},
                           {"id": "t3", "vm": "b1", "protocol": "http"}],
     "/addon/containers?state=true": [
         {"tenant": "tenant-a", "name": "web", "cpus": 0.25, "mem_mb": 128, "status": "running", "state": "running"},
@@ -120,13 +121,15 @@ class MeterTest(unittest.TestCase):
         h = 5 / 60
         # disk: every active VM, running or stopped (a3 is still being created), GB-month
         self.assertEqual(got[("disk", "tenant-a", "a1")][0], 5)
-        self.assertEqual(got[("disk", "tenant-a", "a2")][0], 2)
+        self.assertEqual(got[("disk", "tenant-a", "a2")][0], 10)
         self.assertNotIn(("disk", "tenant-a", "a3"), got)
+        self.assertNotIn(("disk", "tenant-a", "a4"), got)
         self.assertAlmostEqual(got[("disk", "tenant-a", "a1")][1], 5 * h / 730)
-        self.assertAlmostEqual(got[("disk", "tenant-a", "a1")][2], 5 * h / 730 * 0.10)
+        self.assertAlmostEqual(got[("disk", "tenant-a", "a1")][2], 5 * h / 730 * 100)
         # vcpu: running only
         self.assertIn(("vcpu", "tenant-a", "a1"), got)
         self.assertNotIn(("vcpu", "tenant-a", "a2"), got)
+        self.assertNotIn(("vcpu", "tenant-a", "a4"), got)
         # tunnels: counted per VM and given the VM's tenant
         self.assertEqual(got[("tunnels", "tenant-a", "a1")][0], 2)
         self.assertEqual(got[("tunnels", "tenant-b", "b1")][0], 1)
@@ -137,7 +140,7 @@ class MeterTest(unittest.TestCase):
                                       ("tenant-b", "ctr:web"): (0.5, 0.5 * h, 0.5 * h * 25)})
         self.assertTrue(any("container-vcpu: Docker state unknown for 1 container" in line for line in logs))
         # internet: tenant-wide, only where it is on
-        self.assertEqual(got[("internet", "tenant-a", "-")][0], 1)
+        self.assertEqual(got[("internet", "tenant-a", "-")], (1, h, h * 2))
         self.assertNotIn(("internet", "tenant-b", "-"), got)
         # the example command (accounts through the API)
         self.assertEqual(got[("accounts", "tenant-a", "-")][0], 2)
@@ -153,13 +156,15 @@ class MeterTest(unittest.TestCase):
         now = datetime.now(timezone.utc)
         r = M.report(self.cfg, now - timedelta(hours=1), now + timedelta(minutes=1))
         disk_a1 = next(l for l in r["lines"] if (l["metric"], l["vm"]) == ("disk", "a1"))
-        self.assertAlmostEqual(disk_a1["cost"], round(2 * 5 * (5 / 60) / 730 * 0.10, 4))
+        self.assertAlmostEqual(disk_a1["cost"], round(2 * 5 * (5 / 60) / 730 * 100, 4))
+        internet = next(m for m in r["metrics"] if m["metric"] == "internet")
+        self.assertEqual(internet["cost"], 0.3333)
         traffic = next(m for m in r["metrics"] if m["metric"] == "volume")
         self.assertEqual((traffic["quantity"], traffic["unit"]), (7.0, "GB"))
         containers = next(m for m in r["metrics"] if m["metric"] == "container-vcpu")
         self.assertEqual((containers["quantity"], containers["unit"], containers["cost"]), (0.125, "vCPU-hour", 3.125))
         self.assertAlmostEqual(r["total_cost"], round(sum(l["cost"] for l in r["lines"]), 4), places=3)
-        hourly = 3 * 10 + 0.75 * 25 + 0.002 + 3 / 730 + 0.008 + 12 * 0.1 / 730
+        hourly = 3 * 10 + 0.75 * 25 + 2 + 3 / 730 + 0.012 + 30 * 100 / 730
         self.assertAlmostEqual(r["rate_per_hour"], hourly, places=5)
         self.assertEqual(r["currency"], "IDR")
         ra = M.report(self.cfg, now - timedelta(hours=1), now + timedelta(minutes=1), "tenant-a")
@@ -173,6 +178,29 @@ class MeterTest(unittest.TestCase):
         rows = M.sample_once(cfg, self.api, save=False, log=lambda _: None)
         self.assertEqual({row[4]: (row[7], row[9]) for row in rows},
                          {"tenant-a": (0.125, 2.5), "tenant-b": (0.25, 5.0)})
+
+    def test_tunnel_owner_comes_from_the_tunnel_and_fetch_failures_are_isolated(self):
+        metrics = [m for m in self.cfg["metrics"] if m["name"] in {"tunnels", "container-vcpu"}]
+        cfg = {**self.cfg, "metrics": metrics}
+        with patch.dict(DATA, {"/provider/tunnels": [
+            {"id": "t4", "vm": "absent-vm", "protocol": "http", "tenant": "tenant-a"},
+            {"id": "t5", "vm": "a4", "protocol": "http"},
+        ]}):
+            rows = M.sample_once(cfg, self.api, save=False, log=lambda _: None)
+        self.assertEqual({(r[4], r[5]) for r in rows if r[0] == "tunnels"},
+                         {("tenant-a", "absent-vm"), ("tenant-a", "a4")})
+
+        get = self.api.get
+        def unavailable(path):
+            if path == "/provider/tunnels":
+                raise OSError("tunnel API unavailable")
+            return get(path)
+
+        logs = []
+        with patch.object(self.api, "get", side_effect=unavailable):
+            rows = M.sample_once(cfg, self.api, save=False, log=logs.append)
+        self.assertEqual({r[0] for r in rows}, {"container-vcpu"})
+        self.assertTrue(any("metric tunnels: tunnel API unavailable" in log for log in logs))
 
     def test_application_and_customer_command_metrics(self):
         def container(tenant, name, **extra):
@@ -291,6 +319,10 @@ class MeterTest(unittest.TestCase):
             code, r = get("/addon/usage?tenant=tenant-b", "alice")      # a consumer sees only her tenant
             self.assertEqual(code, 200)
             self.assertEqual({l["tenant"] for l in r["lines"]}, {"tenant-a"})
+            self.assertEqual({l["metric"]: l["unit_price"] for l in r["lines"]
+                              if l["metric"] in {"tunnels", "container-vcpu"}},
+                             {"tunnels": 10, "container-vcpu": 25})
+            self.assertTrue(r["last_sample_at"])
             code, r = get("/addon/usage?tenant=tenant-b", "meter")
             self.assertEqual(r["currency"], "IDR")
             self.assertEqual({l["tenant"] for l in r["lines"]}, {"tenant-b"})

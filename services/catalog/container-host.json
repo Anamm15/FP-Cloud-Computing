@@ -1,5 +1,5 @@
 {
-  "host_flavor": "lab-basic",
+  "host_flavor": "lab-container",
   "host_image": "alpine-322",
   "max_hosts": 4,
   "reserve_mb": 256,

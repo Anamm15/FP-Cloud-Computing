@@ -3,6 +3,7 @@
 #   python -m app.metering --once     one sample (for cron or a systemd timer)
 # Each sample adds, for every VM the hub reports as running, one row worth INTERVAL minutes.
 import argparse
+import json
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -13,6 +14,8 @@ from . import config
 from .db import Flavor, Tenant, UsageSample, Vm, engine, init_db, now, utc
 from .infra import labhub
 
+VM_CATALOG = config.KIT.parent / "services" / "catalog" / "flavors.json"
+
 
 def sample_once(minutes=None):
     minutes = minutes or config.METER_INTERVAL
@@ -20,16 +23,20 @@ def sample_once(minutes=None):
     n = 0
     with Session(engine) as s:
         flavors = {f.name: f for f in s.exec(select(Flavor))}
+        prices = (
+            {f["name"]: f["price_per_hour"] for f in json.loads(VM_CATALOG.read_text(encoding="utf-8"))}
+            if VM_CATALOG.is_file() else {f.name: f.price_per_hour for f in flavors.values()}
+        )
         tenants = {t.id: t.name for t in s.exec(select(Tenant))}
         for v in s.exec(select(Vm)):
             if states.get(v.name) != "running":
                 continue
             f = flavors.get(v.flavor)
-            if f is None:
+            if f is None or v.flavor not in prices:
                 continue
             s.add(UsageSample(tenant=tenants.get(v.tenant_id, "?"), vm=v.name, flavor=v.flavor,
                               vcpus=f.vcpus, mem_mb=f.mem_mb, minutes=minutes,
-                              cost=round(f.price_per_hour * minutes / 60, 6)))
+                              cost=round(prices[v.flavor] * minutes / 60, 6)))
             n += 1
         s.commit()
     return n
@@ -49,7 +56,7 @@ def report(s: Session, since: datetime | None = None, until: datetime | None = N
         a["mb_min"] += u.mem_mb * u.minutes
         a["cost"] += u.cost
         a["flavor"] = u.flavor
-    lines = [dict(tenant=t, vm=v, flavor=a["flavor"], vm_hours=round(a["minutes"] / 60, 2),
+    lines = [dict(tenant=t, vm=v, flavor=a["flavor"], minutes=a["minutes"], vm_hours=round(a["minutes"] / 60, 2),
                   vcpu_hours=round(a["vcpu_min"] / 60, 2), ram_gb_hours=round(a["mb_min"] / 1024 / 60, 2),
                   cost=round(a["cost"], 4)) for (t, v), a in sorted(acc.items())]
     return dict(since=since, until=until, lines=lines, total_cost=round(sum(x["cost"] for x in lines), 4))

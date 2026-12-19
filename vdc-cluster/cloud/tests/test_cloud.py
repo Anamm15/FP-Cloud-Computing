@@ -1,6 +1,10 @@
 # One story, in order: the provider onboards two tenants, each tenant works in its own
 # space, the access rules hold, quotas bite, jobs finish, the auditor sees all of it.
-from app import metering
+import json
+
+from sqlmodel import Session, create_engine, select
+
+from app import db, metering
 from tests.conftest import login, run_jobs
 
 H = {}
@@ -127,12 +131,67 @@ def test_delete_tenant_refused_while_it_has_vms(client):
     assert client.delete("/provider/tenants/tenant-b", headers=H["admin"]).status_code == 409
 
 
-def test_metering_and_usage(client):
+def test_metering_and_usage(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(metering, "VM_CATALOG", tmp_path / "missing.json")
     assert metering.sample_once(minutes=60) == 3                                 # three running VMs, one hour
     u = client.get("/tenant/usage", headers=H["bob"]).json()
     assert {l["vm"] for l in u["lines"]} == {"b1", "b2"}
-    assert abs(u["total_cost"] - (0.01 + 0.005)) < 1e-9
+    assert u["total_cost"] == 15
     assert len(client.get("/provider/usage", headers=H["admin"]).json()["lines"]) == 3
+
+
+def test_catalog_meter_rates_all_catalog_vms_in_rupiah(monkeypatch):
+    engine = create_engine("sqlite://")
+    monkeypatch.setattr(db, "engine", engine)
+    monkeypatch.setattr(metering, "engine", engine)
+    db.init_db()
+    catalog = json.loads(metering.VM_CATALOG.read_text(encoding="utf-8"))
+    with Session(engine) as s:
+        t = db.Tenant(name="catalog", vni=200, subnet="10.20.200.0/24",
+                      max_vms=5, max_vcpus=10, max_mem_mb=10000, max_disk_gb=100)
+        s.add(t)
+        s.flush()
+        for f in catalog:
+            s.add(db.Flavor(**{**f, "price_per_hour": 1}))
+        for name in [f["name"] for f in catalog] + ["tiny"]:
+            s.add(db.Vm(name=name, tenant_id=t.id, owner="tester", flavor=name, status="active"))
+        s.commit()
+    monkeypatch.setattr(metering.labhub, "hub", lambda _: "")
+    monkeypatch.setattr(metering.labhub, "table",
+                        lambda _: [{"guest": name, "state": "running"} for name in [f["name"] for f in catalog] + ["tiny"]])
+    assert metering.sample_once(minutes=60) == len(catalog)
+    with Session(engine) as s:
+        r = metering.report(s, tenant="catalog")
+    assert {line["flavor"]: (line["minutes"], line["cost"]) for line in r["lines"]} == {
+        f["name"]: (60, f["price_per_hour"]) for f in catalog
+    }
+
+
+def test_startup_updates_legacy_flavor_prices(monkeypatch):
+    engine = create_engine("sqlite://")
+    monkeypatch.setattr(db, "engine", engine)
+    db.init_db()
+    with Session(engine) as s:
+        flavors = {f.name: f for f in s.exec(select(db.Flavor))}
+        assert {name: f.price_per_hour for name, f in flavors.items()} == {
+            "tiny": 5, "small": 10, "medium": 20,
+        }
+        flavors["tiny"].price_per_hour = 0.005
+        flavors["small"].price_per_hour = 0.01
+        flavors["small"].disk_gb = 8
+        flavors["medium"].price_per_hour = 35
+        s.add(db.Flavor(name="custom", vcpus=1, mem_mb=256, disk_gb=2, price_per_hour=0.005))
+        s.add(db.UsageSample(tenant="tenant-a", vm="old-vm", flavor="tiny",
+                             vcpus=1, mem_mb=256, minutes=60, cost=0.005))
+        s.commit()
+
+    db.init_db()
+    db.init_db()
+    with Session(engine) as s:
+        assert {f.name: f.price_per_hour for f in s.exec(select(db.Flavor))} == {
+            "tiny": 5, "small": 0.01, "medium": 35, "custom": 0.005,
+        }
+        assert s.exec(select(db.UsageSample)).one().cost == 0.005
 
 
 def test_auditor(client):

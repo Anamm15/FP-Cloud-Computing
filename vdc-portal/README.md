@@ -138,7 +138,7 @@ register missing entries. A standalone portal without the catalog uses the API's
 Consumers can compare VM types, VM images, container sizes, container images, quota plans,
 and configured metered rates under **Billing → Pricing**. The pricing page shows every
 catalog VM type and image, with an availability column for registration in the Cloud API.
-Registered types show the live rate. Container sizes show the per-hour service rate when
+The catalog shows the IDR rate for each VM type. Container sizes show the per-hour service rate when
 the container vCPU meter is configured. Container host VMs appear separately as VM charges.
 
 ## Pages
@@ -214,10 +214,13 @@ in the browser tab, so closing the tab logs out.
 
 ## Additional metrics: vdc_meter.py
 
-The kit charges VM running hours at the machine type's price. `vdc_meter.py` adds charges for
+In a catalog deployment, the kit charges running VM hours for the flavors in
+`../services/catalog/flavors.json` at their listed IDR prices. `vdc_meter.py` adds charges for
 other things, defined in `metrics.json`, each with its own price. It gets its data from the cloud
 API and keeps its own database (`state/meter-idr.db`). The console shows
 the charges in the billing pages, on invoices and in the price lists, next to the VM hours.
+The tenant invoice list shows container vCPU-hours and tunnel-hours by month. The detail and
+CSV include the measured quantity, effective unit price, and cost from the stored samples.
 
 The kit's own reports (`/tenant/usage`, `/provider/usage`, `/audit/metering`) still show VM hours
 only; the additional metrics are in the console and in `vdc_meter.py --report`.
@@ -251,7 +254,7 @@ nothing is metered.
   "db": "state/meter-idr.db",
   "metrics": [
     {"name": "disk", "label": "Disk, allocated", "source": "vm", "value": "disk_gb",
-     "when": "always", "kind": "gauge", "per": "month", "unit": "GB-month", "price": 0.10}
+     "when": "always", "kind": "gauge", "per": "month", "unit": "GB-month", "price": 100}
   ]
 }
 ```
@@ -265,7 +268,7 @@ nothing is metered.
 | `when` | `running`, `stopped`, `always` | for `vm` and `tenant`: which VMs count (default `running`) |
 | `kind` | `gauge`, `amount` | `gauge`: a level held over time (value × time); `amount`: used since the last round |
 | `per` | `hour`, `month` | for a gauge: the price is per unit-hour or per unit-month (730 h) |
-| `price` | number | per unit (per `unit`) |
+| `price` | number | IDR per unit (per `unit`) |
 | `enabled` | `true`, `false` | off without deleting it |
 
 | `source` | `value` | gives |

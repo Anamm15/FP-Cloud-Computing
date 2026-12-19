@@ -545,6 +545,24 @@ class ContainerService(unittest.TestCase):
         self.wait(self.call("DELETE", f"/hosts/{name}", token="tok-p"), token="tok-p")
         self.assertEqual(self.call("GET", f"/hosts/{name}")[0], 404)
 
+
+class CatalogTest(unittest.TestCase):
+    def test_default_host_can_run_every_container_flavor(self):
+        directory = os.path.join(HERE, "..", "services", "catalog")
+        if not os.path.isdir(directory):
+            self.skipTest("service catalog is not present")
+        catalog = vc.load_catalog(directory)
+        with open(os.path.join(directory, "container-host.json"), encoding="utf-8") as f:
+            host = json.load(f)
+        with open(os.path.join(directory, "flavors.json"), encoding="utf-8") as f:
+            vm_flavors = {flavor["name"]: flavor for flavor in json.load(f)}
+        vm = vm_flavors[host["host_flavor"]]
+        for flavor in catalog["flavors"]:
+            with self.subTest(flavor=flavor["name"]):
+                self.assertLessEqual(flavor["cpus"], vm["vcpus"])
+                self.assertLessEqual(flavor["mem_mb"], vm["mem_mb"] - host["reserve_mb"])
+
+
 class HostHelperTest(unittest.TestCase):
     def test_exec_checks_and_forwards_argument_count(self):
         helper = os.path.join(HERE, "host", "vdc-host")

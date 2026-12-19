@@ -25,7 +25,7 @@ On the main PC, run `sudo ./cluster.sh hubctl nodes`. Wait for the new spoke to 
 
 ## 2. Onboard a tenant
 
-1. In the provider portal, create a tenant and its initial consumer account. Assign the documented quotas. Two `lab-standard` container hosts require 4 GB RAM, 4 vCPUs, 40 GB of storage, and two free VM slots. PaaS also needs campus port quota and a Ready spoke on a separate physical host for each replica.
+1. In the provider portal, create a tenant and its initial consumer account. Assign the documented quotas. Two `lab-container` hosts require 3 GiB of RAM, 4 vCPUs, 30 GB of storage, and two free VM slots. PaaS also needs campus port quota and a Ready spoke on a separate physical host for each replica.
 2. Confirm tenant internet access or the provider's image cache is available for initial Docker and image setup. Give the customer the portal URL and credentials through the lab's agreed channel.
 3. Ask the customer to sign in, provision the agreed test service, and verify its usage in the portal. Check the `vdc_meter.py` job and billing report if usage is missing.
 
