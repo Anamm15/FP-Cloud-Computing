@@ -404,6 +404,11 @@ async function addonUsage({since, until, tenant} = {}) {
 }
 const addonOk = a => a && !failed(a) ? a : null;               // the report, or null (none or failed)
 const addonCost = a => addonOk(a) ? a.total_cost : 0;
+function meterNotice(a) {
+  if (failed(a)) return "Additional usage unavailable. The amount includes VM compute only.";
+  if (a && a.last_sample_at === null) return "No additional samples saved for this period. The amount includes VM compute only.";
+  return "";
+}
 const vmLabel = vm => vm === "-" ? "(tenant-wide)" : vm;
 // Invoices use the effective rate from stored samples, including after a price change.
 function addonRate(l) {
@@ -1038,9 +1043,11 @@ async function dashConsumer() {
     <div class="card"><h2>Quota</h2>${catalog?.quotas ? kv([["Quota plan", cap(quotaPlanOf(catalog, q) || "custom")]]) : ""}${quotaBar("VMs", u.vms, q.max_vms)}${quotaBar("vCPUs", u.vcpus, q.max_vcpus)}
       ${quotaBar("RAM", u.mem_mb, q.max_mem_mb, mem)}${quotaBar("Disk", u.disk_gb, q.max_disk_gb, x => x + " GB")}${quotaBar("Tunnels", u.tunnels, q.max_tunnels)}
       ${edgeQuota(u, q)}<div class="small muted">Set by the provider. Ask them for more.</div></div>
-    <div class="card"><h2>Billing</h2><div class="muted small">${mtd.label}, so far</div><div class="stat">${money(cost)}</div>
+    <div class="card"><h2>Billing</h2><div class="muted small">${mtd.label}, recorded so far</div><div class="stat">${money(cost)}</div>
+      ${A?.last_sample_at && !failed(use) ? html`<div class="small muted">VM compute ${money(use.total_cost)} + additional metrics ${money(A.total_cost)}<br>Last additional sample ${dt(A.last_sample_at)}</div>` : ""}
+      ${meterNotice(ad) ? note(meterNotice(ad), "warn") : ""}
       <div class="qrow" style="margin-top:10px"><span>Forecast for the month</span><b>${money(forecast)}</b></div>
-      <div class="qrow"><span>Running now</span><span>${rate(rateNow)} / h</span></div>${budgetBar(forecast, cost)}
+      <div class="qrow"><span>Estimated hourly rate</span><span>${rate(rateNow)} / h</span></div>${budgetBar(forecast, cost)}
       <a href="#/billing" class="small">Billing overview →</a></div>
     <div class="card p0" style="grid-column:1/-1"><div class="ch"><h2>Recent operations</h2><a class="small" href="#/jobs">All jobs →</a></div>
       ${failed(jobs) ? errorBox(jobs.__error) : jobsTable(jobs)}</div>
@@ -1067,7 +1074,8 @@ async function dashProvider() {
       <div><div class="stat">${failed(tenants) ? "—" : tenants.length}</div><div class="muted small">tenants</div></div></div>
       <div style="margin-top:12px">${quotaBar("RAM in use (all nodes)", ramT - ramF, ramT, mem)}</div><a class="small" href="#/nodes">Nodes →</a>`}</div>
     <div class="card"><h2>Revenue</h2><div class="muted small">${mtd.label}, so far</div><div class="stat">${failed(use) ? "—" : money(use.total_cost + addonCost(A))}</div>
-      ${A && !failed(use) ? html`<div class="small muted">VM hours ${money(use.total_cost)} + additional metrics ${money(A.total_cost)}</div>` : ""}
+      ${A?.last_sample_at && !failed(use) ? html`<div class="small muted">VM compute ${money(use.total_cost)} + additional metrics ${money(A.total_cost)}<br>Last additional sample ${dt(A.last_sample_at)}</div>` : ""}
+      ${meterNotice(ad) ? note(meterNotice(ad), "warn") : ""}
       <div style="margin-top:10px">${hbars(Object.entries(byTenant).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([t, v]) => ({label: t, v, href: "#/tenants/" + enc(t)})))}</div>
       <a class="small" href="#/billing">Billing overview →</a></div>
     <div class="card p0" style="grid-column:1/-1"><div class="ch"><h2>Tenants</h2><a class="small" href="#/tenants">All tenants →</a></div>
@@ -1384,10 +1392,13 @@ function tenantsTable(ts, costs = {}, catalog) {
     {h: "This month", cls: "right", f: t => money(costs[t.name] || 0)}].filter(Boolean), ts, {empty: html`No tenants yet. ${btn("Onboard a tenant", "tenant-new", {icon: "add", cls: "sm"})}`});
 }
 async function tenantsPage() {
-  const [ts, use, catalog] = await Promise.all([api("/provider/tenants"), soft(api(usageQ({since: monthRange(0).since}))), soft(serviceCatalog())]);
+  const since = monthRange(0).since;
+  const [ts, use, catalog, ad] = await Promise.all([api("/provider/tenants"), soft(api(usageQ({since}))),
+    soft(serviceCatalog()), soft(addonUsage({since}))]);
   const costs = {};
-  if (!failed(use)) use.lines.forEach(l => costs[l.tenant] = (costs[l.tenant] || 0) + l.cost);
-  return html`${pageHead("Tenants", btn("Onboard tenant", "tenant-new", {icon: "add"}), "Customers")}${tcard("", "", tenantsTable(ts, costs, catalog))}`;
+  [...(failed(use) ? [] : use.lines), ...(addonOk(ad)?.lines || [])].forEach(l => costs[l.tenant] = (costs[l.tenant] || 0) + l.cost);
+  return html`${pageHead("Tenants", btn("Onboard tenant", "tenant-new", {icon: "add"}), "Customers")}
+    ${meterNotice(ad) ? note(meterNotice(ad), "warn") : ""}${tcard("", "", tenantsTable(ts, costs, catalog))}`;
 }
 ACT["tenant-new"] = async () => {
   const catalog = await serviceCatalog(), plans = catalog?.quotas;
@@ -1417,8 +1428,10 @@ ACT["tenant-new"] = async () => {
   }
 };
 async function tenantDetail({name}) {
-  const [t, vms, keys, use, users, catalog] = await Promise.all([api(`/provider/tenants/${enc(name)}`), soft(api(`/provider/vms?state=true&tenant=${enc(name)}`)),
-    soft(api(`/provider/tenants/${enc(name)}/keys`)), soft(api(usageQ({since: monthRange(0).since, tenant: name}))), soft(api("/provider/users")), soft(serviceCatalog())]);
+  const since = monthRange(0).since;
+  const [t, vms, keys, use, users, catalog, ad] = await Promise.all([api(`/provider/tenants/${enc(name)}`), soft(api(`/provider/vms?state=true&tenant=${enc(name)}`)),
+    soft(api(`/provider/tenants/${enc(name)}/keys`)), soft(api(usageQ({since, tenant: name}))), soft(api("/provider/users")), soft(serviceCatalog()),
+    soft(addonUsage({since, tenant: name}))]);
   await flavors();
   const q = t.quota, u = t.usage;
   const members = failed(users) ? [] : users.filter(x => x.tenant === name);
@@ -1432,8 +1445,10 @@ async function tenantDetail({name}) {
       ["Gateway", html`<span class="mono">${t.gateway}</span>`], ["Internet", t.internet ? pill("on", "ok") : pill("off")], ["Jump user", html`<code>${t.jump_user}</code>`], ["Onboarded", dt(t.created)]])}</div>
     <div class="card"><h2>Quota (contract)</h2>${catalog?.quotas ? kv([["Quota plan", cap(quotaPlanOf(catalog, q) || "custom")]]) : ""}${quotaBar("VMs", u.vms, q.max_vms)}${quotaBar("vCPUs", u.vcpus, q.max_vcpus)}
       ${quotaBar("RAM", u.mem_mb, q.max_mem_mb, mem)}${quotaBar("Disk", u.disk_gb, q.max_disk_gb, x => x + " GB")}${quotaBar("Tunnels", u.tunnels, q.max_tunnels)}${edgeQuota(u, q)}</div>
-    <div class="card"><h2>This month</h2><div class="stat">${failed(use) ? "—" : money(use.total_cost)}</div>
+    <div class="card"><h2>This month</h2><div class="stat">${failed(use) ? "—" : money(use.total_cost + addonCost(ad))}</div>
       <div class="muted small">${failed(use) ? use.__error : `${num(sum(use.lines, l => l.vm_hours))} VM hours`}</div>
+      ${addonOk(ad)?.last_sample_at && !failed(use) ? html`<div class="small muted">VM compute ${money(use.total_cost)} + additional metrics ${money(ad.total_cost)}</div>` : ""}
+      ${meterNotice(ad) ? note(meterNotice(ad), "warn") : ""}
       <div style="margin-top:10px">${failed(use) ? "" : hbars(use.lines.map(l => ({label: l.vm, v: l.cost})).sort((a, b) => b.v - a.v).slice(0, 6))}</div></div>
   </div>
   <div class="card p0" style="margin-top:16px"><div class="ch"><h2>VM instances</h2></div>${failed(vms) ? errorBox(vms.__error) :
@@ -1645,10 +1660,11 @@ async function billingOverview(_, q) {
     <option value="">All tenants</option>${failed(names) ? "" : names.map(n => html`<option ${n === tenant ? "selected" : ""}>${n}</option>`)}</select>`;
   return html`${pageHead("Billing overview", html`${pick}${btn("Reports", "go", {icon: "chart", cls: "flat", data: {href: "#/billing/reports"}})}`,
       html`${isCons() ? "Billing for tenant " + S.me.tenant : role() === "auditor" ? "Metering" : "Accounting"}${tenant ? " · " + tenant : ""}`)}
+  ${meterNotice(aM) ? note(meterNotice(aM), "warn") : ""}
   <div class="grid">
     <div class="card"><h2>Month to date</h2><div class="muted small">${m.label}</div><div class="stat">${money(costNow)}</div>
       <div class="small muted">${num(sum(mtd.lines, l => l.vm_hours))} VM hours · ${mtd.lines.length} VM(s)</div>
-      ${A ? html`<div class="small muted">VM hours ${money(mtd.total_cost)} + additional metrics ${money(A.total_cost)}</div>` : ""}</div>
+      ${A?.last_sample_at ? html`<div class="small muted">VM compute ${money(mtd.total_cost)} + additional metrics ${money(A.total_cost)}<br>Last additional sample ${dt(A.last_sample_at)}</div>` : ""}</div>
     <div class="card"><h2>Forecast</h2><div class="muted small">End of ${m.label}</div><div class="stat">${money(forecast)}</div>
       <div class="small muted">${rr ? `${rr.running} VM(s) running now at ${rate(rr.rate)}/h` : "at the average rate of this month"}${A ? `, additional metrics ${rate(A.rate_per_hour)}/h` : ""}</div>
       ${isCons() || (isProv() && !tenant) ? budgetBar(forecast, costNow) : ""}</div>
@@ -1662,8 +1678,8 @@ async function billingOverview(_, q) {
     ${A ? html`<div class="card"><h2>Additional metrics, this month</h2>${hbars(A.metrics.map(x => ({label: x.label, v: x.cost})))}
       <div class="small muted" style="margin-top:6px">${A.metrics.map(x => `${x.label}: ${num(x.quantity, 3)} ${x.unit}`).join(" · ") || "nothing metered yet"}</div>
       ${isCons() ? html`<a class="small" href="#/billing/pricing">Prices →</a>` : isProv() ? html`<a class="small" href="#/flavors">Prices →</a>` : ""}</div>` : ""}</div>
-  ${note(html`Metering samples the running VMs every few minutes and charges each sample at its machine type's price per hour. Stopped VMs are not charged.
-    ${A ? "The additional metrics are metered by the provider's add-on meter, each at its own price." : ""}`)}`;
+  ${note(html`VM compute is charged from samples taken while the VM is running.
+    ${A ? "Allocated disk can still accrue charges after a VM stops. Open tunnels and tenant internet access are metered separately." : ""}`)}`;
 }
 ACT["bill-tenant"] = (d, el) => { const {path} = parseHash(); location.hash = "#" + path + (el.value ? "?tenant=" + enc(el.value) : ""); };
 
@@ -1694,6 +1710,7 @@ async function billingReports(_, q) {
   S.report = {rows, arows, by, per};
   const set = (k, v) => { const n = {...q, [k]: v}; if (!v) delete n[k]; return "#/billing/reports?" + new URLSearchParams(n); };
   return html`${pageHead("Cost reports", btn("Export CSV", "csv-report", {icon: "download", cls: "flat"}), isCons() ? "Billing" : "Billing · all tenants")}
+  ${meterNotice(ar) ? note(meterNotice(ar), "warn") : ""}
   <div class="card" style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end">
     <div><span class="flabel">Period</span><div class="seg">${Object.entries(PERIODS).map(([k, l]) => html`<button data-act="go" data-href="${set("period", k === "mtd" ? "" : k)}" class="${(q.period || "mtd") === k ? "on" : ""}">${l}</button>`)}</div></div>
     ${(q.period === "custom") ? html`<form id="cf" style="display:flex;gap:8px;align-items:flex-end"><div><label class="flabel">From</label><input class="inp" type="date" name="since" value="${q.since || ""}"></div>
@@ -1742,6 +1759,7 @@ async function invoicesPage(_, q) {
     Promise.all(months.map(m => soft(addonUsage({since: m.since, until: m.until, tenant: tenant || undefined}))))]);
   return html`${pageHead("Invoices", isCons() ? "" : html`<select class="inp" style="width:auto" data-change="bill-tenant"><option value="">All tenants</option>
       ${failed(names) ? "" : names.map(n => html`<option ${n === tenant ? "selected" : ""}>${n}</option>`)}</select>`, "Billing")}
+    ${meterNotice(extra[0]) ? note(meterNotice(extra[0]), "warn") : ""}
     ${isCons() ? "" : tenant ? "" : note("Showing the sum over all tenants. Choose a tenant for its own invoices.")}
     ${tcard("", "", table([{h: "Invoice", f: x => html`<a href="#/billing/invoices/${x.m.key}${!isCons() && tenant ? "?tenant=" + enc(tenant) : ""}"><b>${invNo(tenant, x.m.key)}</b></a>`},
       {h: "Period", f: x => x.m.label}, {h: "Status", f: x => x.i === 0 ? pill("open (month running)", "warn") : pill("closed", "ok")},
@@ -1776,9 +1794,8 @@ async function invoiceView({month}, q) {
   return html`${pageHead("Invoice " + invNo(tenant, month), failed(ax) ? "" : html`${btn("Print / PDF", "print", {icon: "print"})}${btn("CSV", "csv-inv", {icon: "download", cls: "flat", data: {month, tenant}})}`,
     html`<a href="#/billing/invoices${!isCons() && tenant ? "?tenant=" + enc(tenant) : ""}">Invoices</a> › ${m.label}`)}
   ${open ? note("This month is still running: the invoice shows usage so far and closes on the first of next month (UTC).", "warn") : ""}
-  ${failed(ax) ? note("Additional usage is unavailable. Only the VM subtotal is shown.", "warn")
-    : ax === null ? note("Additional metering is disabled on this portal.", "warn")
-    : A?.last_sample_at === null ? note("No additional metering samples for this period.") : ""}
+  ${meterNotice(ax) ? note(meterNotice(ax), "warn")
+    : ax === null ? note("Additional metering is disabled on this portal.", "warn") : ""}
   <div class="invoice">
     <div class="ih"><div><div style="display:flex;align-items:center;gap:8px;font-size:20px">${ico("hub")}<b style="font-weight:500">vdc-cluster</b></div>
         <div class="small muted">Virtual Data Center · Cloud provider</div></div>
@@ -1799,8 +1816,8 @@ async function invoiceView({month}, q) {
         {h: "Amount", cls: "right", f: l => money(l.cost, 4)}].filter(Boolean), alines,
         {empty: "Nothing metered by the add-on in this period.", foot: [{v: "Additional metrics"}, ...Array(tenant ? 3 : 4).fill({v: ""}), {v: money(A.total_cost), cls: "right"}]})}
       <div class="qrow" style="margin-top:16px;font-size:16px;border-top:2px solid var(--text);padding-top:10px"><b>Total</b><b>${money(r.total_cost + A.total_cost)}</b></div>` : ""}
-    <p class="small muted" style="margin-top:24px">Charges are metered: the running VMs are sampled every few minutes and each sample is charged at the
-      machine type's price per hour. Stopped VMs are not charged.${A ? " Additional metrics are sampled by the provider's add-on meter and charged at their own rates." : ""} Amounts in ${CURRENCY}.</p>
+    <p class="small muted" style="margin-top:24px">VM compute is charged from samples taken while the VM is running.
+      ${A ? "Additional metrics use their own rates. Allocated disk can still accrue charges after a VM stops, and tunnels are billed while open." : ""} Amounts in ${CURRENCY}.</p>
   </div>`;
 }
 ACT["csv-inv"] = async d => {

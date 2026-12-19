@@ -25,6 +25,10 @@ DATA = {
         {"tenant": "tenant-a", "name": "web", "cpus": 0.25, "mem_mb": 128, "status": "running", "state": "running"},
         {"tenant": "tenant-a", "name": "done", "cpus": 1, "mem_mb": 512, "status": "running", "state": "exited"},
         {"tenant": "tenant-a", "name": "lost", "cpus": 1, "mem_mb": 512, "status": "running", "state": "unknown"},
+        {"tenant": "tenant-a", "name": "powered-off", "host": "a2", "cpus": 1, "mem_mb": 512,
+         "status": "running", "state": "unknown"},
+        {"tenant": "tenant-a", "name": "stopped", "host": "a2", "cpus": 1, "mem_mb": 512,
+         "status": "stopped", "state": "unknown"},
         {"tenant": "tenant-a", "name": "new", "cpus": 1, "mem_mb": 512, "status": "creating", "state": "running"},
         {"tenant": "tenant-b", "name": "web", "cpus": 0.5, "mem_mb": 256, "status": "stopped", "state": "running"}],
     "/provider/users": [{"username": "alice", "tenant": "tenant-a"}, {"username": "al2", "tenant": "tenant-a"},
@@ -57,6 +61,13 @@ class FakeApi(BaseHTTPRequestHandler):
             return self.reply(401, {"detail": "not logged in"})
         if self.path == "/auth/me":
             return self.reply(200, me)
+        parsed = urllib.parse.urlsplit(self.path)
+        params = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/provider/usage" and params.get("tenant") == ["tenant-b"]:
+            return self.reply(200 if me["role"] == "provider" else 403, {"total_cost": 64.1667})
+        if parsed.path in ("/addon/containers", "/provider/vms") and params.get("state") == ["true"] and "tenant" in params:
+            rows = [row for row in DATA[parsed.path + "?state=true"] if row["tenant"] in params["tenant"]]
+            return self.reply(200 if me["role"] == "provider" else 403, rows)
         if self.path == "/api/metrics/usage" and self.path in DATA:
             return self.reply(200 if me["tenant"] == "tenant-a" else 403, DATA[self.path])
         if self.path in DATA:
@@ -275,6 +286,9 @@ class MeterTest(unittest.TestCase):
             self.assertIn("COST (IDR)", checked)
             self.assertIn("one round of 5 min: 1.875000 IDR", checked)
             self.assertNotIn("tenant-a", checked)
+            self.assertNotIn("Docker state unknown", checked)
+            self.assertIn("64.17 IDR", checked)
+            self.assertIn("No additional samples saved this month", checked)
             self.assertFalse(os.path.exists(db))
 
             for _ in range(6):
@@ -283,6 +297,13 @@ class MeterTest(unittest.TestCase):
             self.assertEqual((usage["currency"], usage["total_cost"]), ("IDR", 11.25))
             self.assertEqual({m["metric"]: (m["quantity"], m["cost"]) for m in usage["metrics"]},
                              {"container-vcpu": (0.25, 6.25), "tunnels": (0.5, 5)})
+            with open(db, "rb") as f:
+                recorded = f.read()
+            checked = subprocess.check_output(cmd + ["--check", "--tenant", "tenant-b"], text=True, env=env)
+            self.assertIn("75.42 IDR", checked)
+            self.assertIn("Last saved additional sample", checked)
+            with open(db, "rb") as f:
+                self.assertEqual(f.read(), recorded)
 
             with patch.dict(DATA, {"/provider/tunnels": [], "/addon/containers?state=true": [
                 {"tenant": "tenant-b", "name": "web", "cpus": 0.5, "mem_mb": 256,

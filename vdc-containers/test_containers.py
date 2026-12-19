@@ -563,6 +563,27 @@ class CatalogTest(unittest.TestCase):
                 self.assertLessEqual(flavor["mem_mb"], vm["mem_mb"] - host["reserve_mb"])
 
 
+class ProvisioningRecoveryTest(unittest.TestCase):
+    def test_restart_marks_interrupted_provisioning_as_error(self):
+        with tempfile.TemporaryDirectory() as state, patch.object(vc.Conf, "state", state), patch.object(vc, "_db", None):
+            vc.x("INSERT INTO hosts (name,status) VALUES ('booting','creating'),('installing','setting-up'),('healthy','ready')")
+            vc.x("INSERT INTO containers (name,status) VALUES ('pending','creating'),('healthy','running')")
+            vc.x("INSERT INTO stacks (name,status) VALUES ('pending','creating'),('healthy','running')")
+            vc.x("INSERT INTO jobs (id,state) VALUES ('pending','started'),('healthy','finished')")
+            vc.db().close()
+            vc._db = None
+            try:
+                self.assertEqual([r["status"] for r in vc.q("SELECT status FROM hosts ORDER BY name")],
+                                 ["error", "ready", "error"])
+                for table in ("containers", "stacks"):
+                    self.assertEqual([r["status"] for r in vc.q(f"SELECT status FROM {table} ORDER BY name")],
+                                     ["running", "error"])
+                self.assertEqual([r["state"] for r in vc.q("SELECT state FROM jobs ORDER BY id")],
+                                 ["finished", "failed"])
+            finally:
+                vc.db().close()
+
+
 class HostHelperTest(unittest.TestCase):
     def test_exec_checks_and_forwards_argument_count(self):
         helper = os.path.join(HERE, "host", "vdc-host")

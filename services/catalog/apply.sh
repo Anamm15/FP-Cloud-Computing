@@ -4,6 +4,11 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 API="${API:-http://127.0.0.1:36100}"
 
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --with-container-host ) ]]; then
+    echo "usage: $0 [--with-container-host]" >&2
+    exit 2
+fi
+
 : "${TOKEN:?Provider token is required}"
 
 request() {
@@ -70,5 +75,9 @@ while read -r image; do
         exit 1
     fi
 done
+
+if [[ $# -eq 1 ]]; then
+    env -u TOKEN "$DIR/prepare-container-host.sh"
+fi
 
 echo "Custom catalog applied successfully."

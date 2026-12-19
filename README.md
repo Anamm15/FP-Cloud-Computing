@@ -78,7 +78,7 @@ Host `2` harus punya handshake terbaru. `hub` dan `hv201` harus `Ready`. Jika ha
 Jalankan API pada laptop hub setelah `hv201` siap. Pastikan `CLOUD_TUNNELS=yes` di `vdc-cluster/cluster.conf` agar fitur Quick Tunnel tersedia.
 
 ```bash
-sudo apt install -y python3-venv redis-server curl jq
+sudo apt install -y python3-venv redis-server curl jq xorriso
 (cd vdc-cluster && sudo ./cluster.sh cloud install)
 (cd vdc-cluster && sudo ./cluster.sh cloud start)
 (cd vdc-cluster && sudo ./cluster.sh cloud status)
@@ -105,12 +105,12 @@ cloudflared --version
 
 ### Daftarkan katalog dan jalankan portal
 
-Buka Swagger di `http://<ip_hub>:36100/docs`. Ambil `access_token` akun provider dari `POST /auth/token`, lalu masukkan token saat diminta untuk mendaftarkan flavor dan image.
+Buka Swagger di `http://<ip_hub>:36100/docs`. Ambil `access_token` akun provider dari `POST /auth/token`, lalu masukkan token saat diminta. Opsi `--with-container-host` juga membangun dan mendaftarkan `docker-alpine-322`, image VM yang sudah berisi Docker, Docker Compose, dan semua image container dalam katalog. Build pertama memerlukan internet di laptop hub dan akses `sudo` untuk mendaftarkan image ke hub. Jalankan perintah ini sebagai pengguna biasa.
 
 ```bash
 read -rsp 'Token provider: ' TOKEN
 printf '\n'
-TOKEN="$TOKEN" ./services/catalog/apply.sh
+TOKEN="$TOKEN" ./services/catalog/apply.sh --with-container-host
 unset TOKEN
 ```
 
@@ -126,7 +126,7 @@ Buka `http://<ip_hub>:8080/`. Masuk sebagai provider untuk melihat node dan memb
 
 ## Fase 3 — Katalog layanan dan Container as a Service
 
-Jalankan Container API di laptop hub dari root repo pada terminal tersendiri. Perintah pertama memeriksa koneksi ke Cloud API, menyiapkan kunci SSH add-on, lalu keluar. Jika pemeriksaan berhasil, perintah kedua menjalankan layanan di `127.0.0.1:8091`. Biarkan terminal ini tetap terbuka selama memakai portal.
+Jalankan Container API di laptop hub dari root repo pada terminal tersendiri. Pastikan `docker-alpine-322` sudah terdaftar dari Fase 2. Untuk menyiapkannya pada cluster yang sudah berjalan, jalankan `./services/catalog/prepare-container-host.sh`. Perintah `--check` di bawah memeriksa koneksi ke Cloud API dan menyiapkan kunci SSH add-on. Perintah kedua menjalankan layanan di `127.0.0.1:8091`.
 
 ```bash
 ./services/catalog/start-containers.sh --api http://127.0.0.1:36100 --check
@@ -154,7 +154,7 @@ Sebelum membuat container, cek bahwa portal bisa meneruskan request ke Container
 curl -i http://127.0.0.1:8080/addon/containers
 ```
 
-Di portal provider, pilih kuota **Student** untuk menguji satu container host, atau **Developer** atau **Project** untuk menguji beberapa host. Satu container host `lab-container` memerlukan kuota kosong 1,5 GiB RAM, 2 vCPU, 15 GB disk, dan satu slot VM. Host menyisakan 1.280 MiB RAM untuk container setelah mencadangkan 256 MiB bagi Alpine dan Docker. Host perlu akses internet tenant untuk mengambil Docker dan image yang belum tersedia di cache.
+Di portal provider, pilih kuota **Student** untuk menguji satu container host, atau **Developer** atau **Project** untuk menguji beberapa host. Satu container host `lab-container` memerlukan kuota kosong 1,5 GiB RAM, 2 vCPU, 15 GB disk, dan satu slot VM. Host menyisakan 1.280 MiB RAM untuk container setelah mencadangkan 256 MiB bagi Alpine dan Docker. Image di luar katalog memerlukan akses registry dari VM atau arsip image di cache add-on.
 
 Di portal consumer, buka **Containers → Run a container** dan pilih `nginx:alpine`, flavor `ctr-micro`, serta container port `80`. Pilih akses kampus jika ingin menguji dari laptop lain dan kuota port tersedia. Pastikan job selesai, container berstatus `running`, dan halaman Nginx bisa dibuka dari jaringan yang sesuai dengan mode aksesnya. [Katalog layanan](services/catalog/README.md) · [Container API](vdc-containers/README.md)
 
@@ -171,11 +171,11 @@ printf '\n'
 export VDC_METER_USER VDC_METER_PASSWORD
 
 
-python3 vdc-portal/vdc_meter.py --check
+python3 vdc-portal/vdc_meter.py --check --tenant test
 python3 vdc-portal/vdc_meter.py
 ```
 
-Biarkan satu proses meter aktif. Portal dan meter harus memakai file konfigurasi yang sama. Di portal tenant, buka **Billing → Reports** untuk melihat pemakaian atau **Billing → Invoices** untuk melihat jumlah vCPU-hour container dan tunnel-hour per bulan. Buka detail invoice untuk melihat pemakaian, tarif, biaya setiap sumber daya, dan CSV dalam `IDR`. Sampel bawaan diambil setiap lima menit dan periode tagihan memakai UTC. [Metering dan billing smoke test](services/catalog/README.md#billing-and-metering)
+Biarkan satu proses meter tambahan aktif. `--check` mengestimasi biaya untuk satu interval dari kondisi saat ini dan menampilkan total bulan berjalan yang sudah tercatat. Hanya proses meter yang menyimpan sampel tambahan untuk invoice. Portal dan meter harus memakai file konfigurasi yang sama. Di portal tenant, buka **Billing → Reports** untuk melihat pemakaian atau **Billing → Invoices** untuk melihat jumlah vCPU-hour container dan tunnel-hour per bulan. Buka detail invoice untuk melihat pemakaian, tarif, biaya setiap sumber daya, dan CSV dalam `IDR`. Sampel bawaan diambil setiap lima menit dan periode tagihan memakai UTC. [Metering dan billing smoke test](services/catalog/README.md#billing-and-metering)
 
 ### 4.2 Akses web publik dengan Cloudflare Quick Tunnel
 

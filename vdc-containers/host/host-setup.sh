@@ -12,8 +12,8 @@ if [ -f /etc/alpine-release ]; then
     echo "installing docker and docker compose (apk)"
     # docker is in the community repository
     sed -i -E 's|^#[[:space:]]*(http.*/community)[[:space:]]*$|\1|' /etc/apk/repositories
-    apk update -q
-    apk add -q docker docker-cli-compose docker-openrc
+    timeout -k 10 300 apk add --no-cache docker docker-cli-compose docker-openrc ||
+      die "could not install Docker from Alpine repositories within 300 s. Check repository access or use a prepared Docker host image"
   fi
   rc-update add docker default >/dev/null 2>&1 || true
   rc-update add local default >/dev/null 2>&1 || true
@@ -25,9 +25,10 @@ elif command -v apt-get >/dev/null; then
   if ! have_docker; then
     echo "installing docker and docker compose (apt)"
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -q
-    apt-get install -y -q docker.io
-    apt-get install -y -q docker-compose-v2 2>/dev/null || apt-get install -y -q docker-compose-plugin
+    timeout -k 10 180 apt-get update -q || die "could not refresh apt repositories within 180 s. Check repository access"
+    timeout -k 10 300 apt-get install -y -q docker.io || die "could not install Docker with apt within 300 s"
+    timeout -k 10 120 apt-get install -y -q docker-compose-v2 2>/dev/null ||
+      timeout -k 10 120 apt-get install -y -q docker-compose-plugin || die "could not install Docker Compose with apt"
   fi
   cat >/etc/systemd/system/vdc-addrs.service <<'UNIT'
 [Unit]

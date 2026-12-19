@@ -99,8 +99,13 @@ def db():
         # a job that was running when the service stopped will not finish
         _db.execute("UPDATE jobs SET state='failed', error='interrupted: the service stopped', ended=? "
                     "WHERE state IN ('queued','started')", (now(),))
+        _db.execute("UPDATE hosts SET status='error', error='host setup interrupted; check the VM before retrying' "
+                    "WHERE status IN ('creating','setting-up')")
         _db.execute("UPDATE hosts SET status='error', error='host deletion interrupted; check the VM before retrying' "
                     "WHERE status='deleting'")
+        for table in ("containers", "stacks"):
+            _db.execute(f"UPDATE {table} SET status='error', error='creation interrupted; check the host before retrying' "
+                        "WHERE status='creating'")
         _db.commit()
     return _db
 
@@ -454,8 +459,11 @@ def setup_host(h, log):
     h["root"] = root
     x("UPDATE hosts SET root=? WHERE name=?", (root, h["name"]))
     seed_alpine_packages(h, log)
-    log(f"{h['name']}: installing vdc-host and Docker (host-setup.sh)")
-    out = ssh(h, (root + " sh -s").strip(), stdin=setup_payload(), timeout=900, log=None)
+    log(f"{h['name']}: configuring and checking Docker (host-setup.sh)")
+    try:
+        out = ssh(h, (root + " sh -s").strip(), stdin=setup_payload(), timeout=900)
+    except Fail as e:
+        raise Fail(e.code, f"Docker host setup failed: {e.detail}") from e
     for line in out.splitlines()[-3:]:
         log(f"{h['name']}: {line}")
     x("UPDATE hosts SET status='ready', error=NULL WHERE name=?", (h["name"],))

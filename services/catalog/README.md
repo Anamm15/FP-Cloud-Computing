@@ -6,15 +6,21 @@ uses `container-flavors.json`, `container-images.json`, and `container-host.json
 ## Run the Container API and portal
 
 The Cloud API must be running on the lab PC with the VM catalog applied. The container service
-uses a `lab-container` VM with `alpine-322` for each new host. Each host needs 1536 MiB of
+uses a `lab-container` VM with `docker-alpine-322` for each new host. Each host needs 1536 MiB of
 RAM, 2 vCPUs, 15 GB of disk, and one VM slot. The service reserves 256 MiB for Alpine and
 Docker, leaving 1280 MiB for containers. That fits a `ctr-large` database and a `ctr-basic`
 container together. The service allows up to four hosts per tenant, subject to tenant quota
 and cluster capacity. With no other VMs, Student has quota for one host, Developer for two,
 and Project for three.
 
-On an existing deployment, run `./services/catalog/apply.sh` with a provider token to register
-`lab-container`, then restart the catalog launcher so it uses the new default for new hosts.
+For a fresh deployment, run `./services/catalog/apply.sh --with-container-host` with a provider
+token. The installer uses Packer, QEMU, and `xorriso` (or `mkisofs`) on the lab PC to build the
+VM image from the catalog's `alpine-322` base. The build installs Docker and Compose and pulls
+the images listed in `container-images.json`. It needs internet access during the build and
+uses `sudo` to register the completed image with the hub. Run the installer as your lab user.
+On an existing deployment that already has the `lab-container` flavor, run
+`./services/catalog/prepare-container-host.sh` directly, then restart the catalog launcher.
+Rerunning preparation reuses the registered image, or a matching local build after a hub reset.
 
 | VM flavor | vCPU | RAM (MiB) | Disk (GB) | Typical use |
 | --- | ---: | ---: | ---: | --- |
@@ -41,8 +47,8 @@ python3 vdc-portal/portal.py --meter-config vdc-portal/metrics.json --addon cont
 The add-on listens on loopback. Users reach it through the portal and sign in with their
 Cloud API tenant account. In **Containers → Run a container**, the image selector groups
 images by category and selects the recommended flavor. Tenants can choose another flavor.
-The host uses tenant internet access to install Docker and pull images when they are absent
-from the local cache.
+New hosts created from `docker-alpine-322` can start the preloaded catalog images without
+tenant internet access. Other images use the cache below or are pulled from their registry.
 
 ### Local cache
 
@@ -105,12 +111,14 @@ following from the repository root with a provider account for the meter and its
 `VDC_METER_PASSWORD` or a `--password-file`:
 
 ```bash
-python3 vdc-portal/vdc_meter.py --user meter --check
+python3 vdc-portal/vdc_meter.py --user meter --check --tenant test
 python3 vdc-portal/vdc_meter.py --user meter
 python3 vdc-portal/portal.py --meter-config vdc-portal/metrics.json --addon containers=http://127.0.0.1:8091
 ```
 
-Run the last two commands in separate terminals or as supervised services. Use one instance of each
+Run the last two commands in separate terminals or as supervised services. For an interactive
+launch, `--user meter` prompts for the password if no environment variable or password file is set.
+Use one instance of each
 meter. The VM meter and the portal meter both sample every five minutes by default. With fixed
 interval sampling, brief activity between two observations can be missed, and a repeated run can
 count the same time twice. The portal's `disk` and `internet` metrics are also enabled by default;
@@ -128,6 +136,13 @@ after changing `metrics.json` so both read the same rates. The Cloud API VM samp
 catalog each round.
 
 ### Review the invoice
+
+In `--check`, `VALUE` is the observed level, such as one open tunnel or 15 GB of allocated disk.
+`QUANTITY` prorates that level over one sampling interval and `COST` multiplies it by the rate.
+The recorded month-to-date section shows the VM compute subtotal from the Cloud API plus the
+saved add-on subtotal from the same database used by the portal. `--report` gives the saved add-on
+breakdown for a tenant and period. Run the collector while the resources are active to capture their
+usage. An open tunnel continues to count until it is closed or expires, even if its VM is stopped.
 
 Multiply each quantity by its unit rate and add the line amounts. A running hour of `ctr-micro`
 costs Rp6.25, `ctr-basic` costs Rp12.50, `ctr-standard` costs Rp18.75, and `ctr-large` costs Rp25. The portal

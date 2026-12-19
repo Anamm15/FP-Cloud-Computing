@@ -13,6 +13,7 @@ VDC_METER_USER / VDC_METER_PASSWORD, or --user and --password-file. Python 3.8+ 
 library only. portal.py reads the same database to show the charges in the web console.
 """
 import argparse
+import getpass
 import json
 import math
 import os
@@ -25,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -173,7 +175,7 @@ def vm_selected(v, when):
     return when == "always" or (when == "running" and running) or (when == "stopped" and not running)
 
 
-def measure(m, snap, api, cfg, log=print):
+def measure(m, snap, api, cfg, log=print, tenant_filter=None):
     """Measurements for one metric; counter commands also return an epoch."""
     src, out = m["source"], []
     if src == "vm":
@@ -201,6 +203,7 @@ def measure(m, snap, api, cfg, log=print):
                 out.append((t["name"], "-", float(x)))
     elif src == "command":
         env = dict(os.environ, VDC_API=cfg["api"], VDC_TOKEN=api.token or "", VDC_METRIC=m["name"],
+                   VDC_METER_TENANT=tenant_filter or "",
                    VDC_INTERVAL_MINUTES=str(cfg["interval_minutes"]))
         r = subprocess.run(m["command"], shell=True, capture_output=True, text=True, timeout=m.get("timeout", 120),
                            env=env, cwd=HERE)
@@ -294,7 +297,7 @@ def priced_rows(measurements, minutes, db, save):
     return rows
 
 
-def sample_once(cfg, api, save=True, log=print):
+def sample_once(cfg, api, save=True, log=print, tenant_filter=None):
     minutes = float(cfg["interval_minutes"])
     snap = snapshot(api, cfg.get("vm_flavors"))
     measurements = []
@@ -303,11 +306,11 @@ def sample_once(cfg, api, save=True, log=print):
             continue
         observed_ns = time.time_ns()
         try:
-            vals = measure(m, snap, api, cfg, log=log)
+            vals = measure(m, snap, api, cfg, log=log, tenant_filter=tenant_filter)
         except Exception as e:                               # one bad metric does not stop the others
             log(f"{iso(utcnow())} metric {m['name']}: {e}")
             continue
-        measurements.append((m, observed_ns, vals))
+        measurements.append((m, observed_ns, [v for v in vals if not tenant_filter or v[0] == tenant_filter]))
     if save:
         c = connect(cfg["db"])
         try:
@@ -339,7 +342,6 @@ def report(cfg, since=None, until=None, tenant=None):
                rate_per_hour=0.0, last_sample_at=None)
     if not os.path.exists(cfg["db"]):
         return out
-    c = connect(cfg["db"])
     q = ("select r.ts, s.metric, s.label, s.unit, s.kind, s.tenant, s.vm, s.quantity, s.cost "
          "from sample s join round r on r.id = s.round_id where r.ts >= ? and r.ts < ?")
     args = [iso(since), iso(until)]
@@ -347,27 +349,31 @@ def report(cfg, since=None, until=None, tenant=None):
         q += " and s.tenant = ?"
         args.append(tenant)
     lines, metrics, days = {}, {}, defaultdict(float)
-    for ts, metric, label, unit, kind, t, vm, qty, cost in c.execute(q, args):
-        k = (metric, t, vm)
-        ln = lines.setdefault(k, dict(metric=metric, label=label, unit=unit, tenant=t, vm=vm, quantity=0.0, cost=0.0))
-        ln["quantity"] += qty
-        ln["cost"] += cost
-        mt = metrics.setdefault(metric, dict(metric=metric, label=label, unit=unit, quantity=0.0, cost=0.0))
-        mt["quantity"] += qty
-        mt["cost"] += cost
-        days[ts[:10]] += cost
-    # the rate now: what the newest round in the period cost per hour (gauges only)
-    last = c.execute("select id, minutes, ts from round where ts >= ? and ts < ? order by ts desc, id desc limit 1",
-                     args[:2]).fetchone()
-    if last:
-        out["last_sample_at"] = last[2]
-        q2 = "select coalesce(sum(cost), 0) from sample where round_id = ? and kind = 'gauge'"
-        a2 = [last[0]]
-        if tenant:
-            q2 += " and tenant = ?"
-            a2.append(tenant)
-        out["rate_per_hour"] = round(c.execute(q2, a2).fetchone()[0] / (last[1] / 60), 6)
-    c.close()
+    with closing(sqlite3.connect(Path(cfg["db"]).resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as c:
+        c.execute("begin")
+        tables = c.execute("select count(*) from sqlite_master where type='table' and name in ('round','sample')")
+        if tables.fetchone()[0] != 2:
+            return out
+        for ts, metric, label, unit, kind, t, vm, qty, cost in c.execute(q, args):
+            k = (metric, t, vm)
+            ln = lines.setdefault(k, dict(metric=metric, label=label, unit=unit, tenant=t, vm=vm, quantity=0.0, cost=0.0))
+            ln["quantity"] += qty
+            ln["cost"] += cost
+            mt = metrics.setdefault(metric, dict(metric=metric, label=label, unit=unit, quantity=0.0, cost=0.0))
+            mt["quantity"] += qty
+            mt["cost"] += cost
+            days[ts[:10]] += cost
+        # The rate is taken from the same database snapshot as the period totals.
+        last = c.execute("select id, minutes, ts from round where ts >= ? and ts < ? order by ts desc, id desc limit 1",
+                         args[:2]).fetchone()
+        if last:
+            out["last_sample_at"] = last[2]
+            q2 = "select coalesce(sum(cost), 0) from sample where round_id = ? and kind = 'gauge'"
+            a2 = [last[0]]
+            if tenant:
+                q2 += " and tenant = ?"
+                a2.append(tenant)
+            out["rate_per_hour"] = round(c.execute(q2, a2).fetchone()[0] / (last[1] / 60), 6)
     r4 = lambda d: {**d, "quantity": round(d["quantity"], 4), "cost": round(d["cost"], 4)}
     out["lines"] = [dict(r4(v), unit_price=round(v["cost"] / v["quantity"], 6) if v["quantity"] else None)
                     for _, v in sorted(lines.items())]
@@ -375,6 +381,36 @@ def report(cfg, since=None, until=None, tenant=None):
     out["days"] = [dict(date=k, cost=round(v, 4)) for k, v in sorted(days.items())]
     out["total_cost"] = round(sum(v["cost"] for v in lines.values()), 4)
     return out
+
+
+def show_recorded_month(cfg, api, tenant):
+    now = utcnow()
+    since = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    extra = report(cfg, since=since, tenant=tenant)
+    params = {"since": iso(since)}
+    if tenant:
+        params["tenant"] = tenant
+    print(f"\nRecorded month to date ({since:%Y-%m} UTC, {tenant or 'all tenants'})")
+    try:
+        compute = api.get("/provider/usage?" + urllib.parse.urlencode(params))["total_cost"]
+    except (urllib.error.URLError, OSError) as e:
+        compute = None
+        print(f"VM compute subtotal unavailable ({getattr(e, 'reason', e)})")
+    if compute is not None:
+        print(f"VM compute                       {compute:.2f} {CURRENCY}")
+    print(f"Additional metrics               {extra['total_cost']:.2f} {CURRENCY}")
+    if compute is not None:
+        print(f"Dashboard total (recorded)       {compute + extra['total_cost']:.2f} {CURRENCY}")
+    print(f"Additional usage database        {cfg['db']}")
+    if extra["last_sample_at"] is None:
+        print("No additional samples saved this month. Start vdc_meter.py without --check to collect them.")
+    else:
+        last = extra["last_sample_at"]
+        print(f"Last saved additional sample     {last}")
+        if now - parse_time(last) > timedelta(minutes=2 * cfg["interval_minutes"]):
+            print("Additional samples are overdue. Check the meter process.")
+        for metric in extra["metrics"]:
+            print(f"  {metric['metric']}: {metric['quantity']:.4f} {metric['unit']} / {metric['cost']:.4f} {CURRENCY}")
 
 
 # ------------------------------------------------------------------------------------------ main
@@ -397,6 +433,8 @@ def main():
     if a.password_file:
         with open(a.password_file) as f:
             pw = f.read().strip()
+    if a.user and not pw and sys.stdin.isatty():
+        pw = getpass.getpass(f"Provider password for {a.user}: ")
     api = Api(cfg["api"], a.user, pw)
     if a.check or a.once:
         try:
@@ -404,14 +442,14 @@ def main():
         except (urllib.error.URLError, OSError) as e:
             raise SystemExit(f"vdc-meter: the API at {cfg['api']} does not answer ({getattr(e, 'reason', e)})")
     if a.check:
-        rows = sample_once(cfg, api, save=False)
-        if a.tenant:
-            rows = [row for row in rows if row[4] == a.tenant]
+        rows = sample_once(cfg, api, save=False, tenant_filter=a.tenant)
+        print("Preview of additional metrics for one sampling interval. No sample is saved.")
         cost_header = f"COST ({CURRENCY})"
         print(f"{'METRIC':14} {'TENANT':14} {'RESOURCE':12} {'VALUE':>10} {'QUANTITY':>12} {'UNIT':14} {cost_header:>12}")
         for name, _, unit, _, t, vm, value, q, _, cost in rows:
             print(f"{name:14} {t:14} {vm:12} {value:10.3f} {q:12.6f} {unit:14} {cost:12.6f}")
         print(f"one round of {cfg['interval_minutes']} min: {sum(r[-1] for r in rows):.6f} {CURRENCY}")
+        show_recorded_month(cfg, api, a.tenant)
         return
     names = ", ".join(m["name"] for m in cfg.get("metrics", []) if m.get("enabled", True)) or "none"
     print(f"vdc-meter: API {cfg['api']} as {a.user}, every {cfg['interval_minutes']} min, metrics: {names}; "
