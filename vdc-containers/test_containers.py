@@ -546,6 +546,20 @@ class ContainerService(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/hosts/{name}")[0], 404)
 
 
+class LifecycleUsageTest(unittest.TestCase):
+    def test_short_lived_container_and_restart(self):
+        def event(container, name, action, sec):
+            labels = {"vdc.tenant": "tenant-a", "vdc.cpus": "0.5", "name": name}
+            return {"Actor": {"ID": container, "Attributes": labels}, "Action": action, "timeNano": sec * 10**9}
+        events = [event("short", "short", "start", 104), event("short", "short", "die", 106),
+                  event("stop", "stop", "die", 105), event("stop", "stop", "start", 108)]
+        inspections = [["active", "/active", {"vdc.tenant": "tenant-a"},
+                        {"StartedAt": "1970-01-01T00:01:39.123456789Z", "FinishedAt": "0001-01-01T00:00:00Z"}]]
+        rows = vc.docker_seconds(events, inspections, 100, 110, {("tenant-a", "active"): 0.25})
+        self.assertEqual({r["resource"]: r["seconds"] for r in rows},
+                         {"ctr:short": 1, "ctr:stop": 3.5, "ctr:active": 2.5})
+
+
 class CatalogTest(unittest.TestCase):
     def test_default_host_can_run_every_container_flavor(self):
         directory = os.path.join(HERE, "..", "services", "catalog")

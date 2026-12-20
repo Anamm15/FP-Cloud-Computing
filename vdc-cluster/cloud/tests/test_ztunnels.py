@@ -1,10 +1,11 @@
 # Cloudflare quick tunnels: a stand-in cloudflared (conftest.py) prints a trycloudflare URL.
 import os
+from datetime import timedelta
 
 from sqlmodel import Session
 
 from app import config, tunnels
-from app.db import Tunnel, engine, now
+from app.db import Tunnel, engine, now, utc
 from tests.conftest import login
 
 H = {}
@@ -44,6 +45,17 @@ def test_close_stops_cloudflared(client):
     with Session(engine) as s:
         pid = s.get(Tunnel, H["t1"]["id"]).pid
     assert client.delete(f"/tenant/tunnels/{H['t1']['id']}", headers=H["zed"]).status_code == 204
+    with Session(engine) as s:
+        row = s.get(Tunnel, H["t1"]["id"])
+        assert row.closed_at is not None
+        start, stop = utc(row.created), utc(row.closed_at)
+    params = {"since": start.isoformat(), "until": (stop + timedelta(seconds=10)).isoformat()}
+    url = "/provider/tunnels/usage"
+    assert client.get(url, headers=H["zed"], params=params).status_code == 403
+    usage = client.get(url, headers=H["admin"], params=params)
+    assert usage.status_code == 200
+    row = next(item for item in usage.json() if item["protocol"] == "http")
+    assert row["tenant"] == "tenant-z" and abs(row["seconds"] - (stop - start).total_seconds()) < 0.001
     import time
     for _ in range(20):
         if not tunnels.alive(pid):

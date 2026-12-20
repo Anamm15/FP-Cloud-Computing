@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS stacks (tenant TEXT, name TEXT, host TEXT, compose TE
     ports TEXT, expose TEXT, status TEXT, error TEXT, created TEXT, PRIMARY KEY (tenant, name));
 CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, tenant TEXT, username TEXT, kind TEXT, target TEXT,
     state TEXT, log TEXT, error TEXT, created TEXT, ended TEXT);
+CREATE TABLE IF NOT EXISTS deleted_container_specs (
+    host TEXT, tenant TEXT, name TEXT, cpus REAL, PRIMARY KEY (host, tenant, name));
 """
 _db_lock = threading.RLock()
 _db = None
@@ -209,8 +211,9 @@ def ssh(host, args, stdin=None, timeout=300, log=None, check=True, archive=None)
         raise Fail(504, f"{host['name']}: no answer in {timeout} s")
     out = (p.stdout + p.stderr).strip()
     if check and p.returncode != 0:
+        detail = p.stderr.strip() or p.stdout.strip() or f"ssh exit {p.returncode}"
         raise Fail(409 if p.returncode != 255 else 502,
-                   f"{host['name']}: " + (out.splitlines()[-1] if out else f"ssh exit {p.returncode}"))
+                   f"{host['name']}: {detail}")
     return out if check else (p.returncode, out)
 
 
@@ -623,7 +626,7 @@ def job_create_container(log, kit, me, spec):
               (h["name"], json.dumps(ports), tenant, spec["name"]))
         seed_container_image(h, spec["image"], log)
         run = ["run", "--name", spec["name"], "--label", "vdc.managed=1", "--label", f"vdc.tenant={tenant}",
-               "--restart", "unless-stopped", "--cpus", spec["cpus"], "--memory", f"{spec['mem_mb']}m"]
+               "--label", f"vdc.cpus={spec['cpus']}", "--restart", "unless-stopped", "--cpus", spec["cpus"], "--memory", f"{spec['mem_mb']}m"]
         for k, v in spec["env"].items():
             run += ["-e", f"{k}={v}"]
         if spec["expose"] == "floating":
@@ -684,7 +687,13 @@ def job_delete_container(log, kit, me, c):
     except Fail as e:
         x("UPDATE containers SET status='error', error=? WHERE tenant=? AND name=?", (e.detail, c["tenant"], c["name"]))
         raise
-    x("DELETE FROM containers WHERE tenant=? AND name=?", (c["tenant"], c["name"]))
+    with _db_lock:
+        conn = db()
+        with conn:
+            if c["host"]:
+                conn.execute("INSERT OR IGNORE INTO deleted_container_specs VALUES (?, ?, ?, ?)",
+                             (c["host"], c["tenant"], c["name"], c["cpus"]))
+            conn.execute("DELETE FROM containers WHERE tenant=? AND name=?", (c["tenant"], c["name"]))
     log(f"container {c['name']} deleted")
 
 
@@ -831,6 +840,84 @@ def live_states(hosts):
     return out
 
 
+def docker_seconds(events, inspections, since, until, fallback):
+    """Integrate Docker start/die events, using inspect for runs spanning the window."""
+    states, specs = {}, {}
+    for event in events:
+        actor = event["Actor"]
+        cid, labels = actor["ID"], actor["Attributes"]
+        states.setdefault(cid, set()).add((event["timeNano"], event["Action"] == "start"))
+        specs[cid] = (labels, labels.get("name"))
+    for cid, name, labels, state in inspections:
+        specs[cid] = (labels, name.lstrip("/"))
+        transitions = states.setdefault(cid, set())
+        for field, running in (("StartedAt", True), ("FinishedAt", False)):
+            stamp = state[field]
+            if not stamp.startswith("0001-"):
+                whole, _, fraction = stamp.removesuffix("Z").partition(".")
+                ns = int(datetime.fromisoformat(whole).replace(tzinfo=timezone.utc).timestamp()) * 10**9
+                transitions.add((ns + int(fraction.ljust(9, "0")), running))
+    start, end = since * 10**9, until * 10**9
+    usage = {}
+    for cid, transitions in states.items():
+        labels, name = specs[cid]
+        tenant = labels.get("vdc.tenant")
+        cpus = labels.get("vdc.cpus") or fallback.get((tenant, name))
+        if not tenant or not name or not cpus:
+            continue
+        ordered = sorted(transitions)
+        # A stop without a preceding start closes a run already in progress.
+        active = bool(ordered and not ordered[0][1])
+        cursor, elapsed = start, 0
+        for at, running in ordered:
+            if at >= end:
+                break
+            if active:
+                elapsed += max(0, at - cursor)
+            cursor, active = max(cursor, at), running
+        if active:
+            elapsed += end - cursor
+        if elapsed:
+            key = tenant, "ctr:" + name
+            usage[key] = usage.get(key, 0) + float(cpus) * elapsed / 10**9
+    return [dict(tenant=t, resource=r, seconds=seconds) for (t, r), seconds in usage.items()]
+
+
+def container_usage(kit, since, until):
+    hosts = q("SELECT * FROM hosts WHERE status='ready'")
+    vm_states = {v["name"]: v.get("state") for v in kit.call("GET", "/provider/vms?state=true")}
+    out = []
+    for host in hosts:
+        rows = q("SELECT tenant, name, cpus FROM containers WHERE host=?", (host["name"],))
+        deleted = q("SELECT tenant, name, cpus FROM deleted_container_specs WHERE host=?", (host["name"],))
+        fallback = {(r["tenant"], r["name"]): r["cpus"] for r in rows + deleted}
+        fmt = '[{{json .Id}},{{json .Name}},{{json .Config.Labels}},{{json .State}}]'
+        docker = (host["root"] + " docker").strip()
+        command = f"""set -e
+{docker} events --since {since} --until {until} --filter type=container --filter label=vdc.managed=1 --filter event=start --filter event=die --format '{{{{json .}}}}'
+printf '%s\n' --inspect--
+ids=$({docker} ps -aq --filter label=vdc.managed=1 --filter label=vdc.tenant)
+if [ -n "$ids" ]; then
+    {docker} inspect --format {shlex.quote(fmt)} $ids
+fi"""
+        try:
+            result = ssh(host, command, timeout=30)
+        except Fail:
+            if vm_states.get(host["name"]) == "shut off":
+                continue
+            raise
+        events, marker, inspections = result.partition("--inspect--")
+        if not marker:
+            raise Fail(502, f"{host['name']}: incomplete Docker lifecycle data")
+        try:
+            out.extend(docker_seconds([json.loads(line) for line in events.splitlines() if line.strip()],
+                                      [json.loads(line) for line in inspections.splitlines() if line.strip()],
+                                      since, until, fallback))
+        except (ValueError, KeyError, TypeError) as e:
+            raise Fail(502, f"{host['name']}: invalid Docker lifecycle data") from e
+    return out
+
+
 def scope(me, query):
     """the tenant a request may see: its own for a consumer, any (or ?tenant=) for provider/auditor"""
     if me["role"] == "consumer":
@@ -950,6 +1037,16 @@ class Handler(BaseHTTPRequestHandler):
                              reserve_mb=Conf.reserve_mb, host_ports=f"{Conf.host_ports[0]}-{Conf.host_ports[1]}",
                              expose=list(EXPOSE), catalog=Conf.catalog, host_selection=True, spoke_placement=True, physical_host_placement=True,
                              verified_scale_down=True)
+        if p == ["usage"] and m == "GET":
+            if role != "provider":
+                raise Fail(403, "provider role required")
+            try:
+                since, until = int(query["since"]), int(query["until"])
+                if not 0 < since < until <= int(time.time()):
+                    raise ValueError
+            except (KeyError, ValueError):
+                raise Fail(422, "since and until must be increasing Unix timestamps ending in the past")
+            return 200, container_usage(kit, since, until)
         # jobs
         if p[:1] == ["jobs"]:
             t = scope(me, query)

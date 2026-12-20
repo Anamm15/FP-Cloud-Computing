@@ -388,6 +388,26 @@ def all_tunnels(s: Session = Depends(get_session)):
     return [access.tunnel_out(s, t) for t in s.exec(select(Tunnel).where(Tunnel.closed == False))]  # noqa: E712
 
 
+@router.get("/tunnels/usage", tags=[ACC], summary="Seconds of tunnel use in a billing window")
+def tunnel_usage(since: datetime, until: datetime, s: Session = Depends(get_session)):
+    since, until = utc(since), min(utc(until), now())
+    if until <= since:
+        return []
+    access.expire_tunnels(s)
+    rows = s.exec(select(Tunnel, Tenant.name).join(Tenant, Tenant.id == Tunnel.tenant_id).where(
+        Tunnel.created < until, Tunnel.expires > since,
+        (Tunnel.closed == False) | (Tunnel.closed_at > since),  # noqa: E712
+    ))
+    out = []
+    for tunnel, tenant in rows:
+        start = max(since, utc(tunnel.created))
+        end = min(until, utc(tunnel.expires), utc(tunnel.closed_at) or until)
+        if end > start:
+            out.append(dict(tenant=tenant, resource=tunnel.vm, protocol=tunnel.protocol,
+                            seconds=(end - start).total_seconds()))
+    return out
+
+
 @router.delete("/tunnels/{tid}", status_code=204, tags=[ACC], summary="Close any tunnel")
 def kill_tunnel(tid: str, c: Caller = Depends(provider), s: Session = Depends(get_session)):
     t = s.get(Tunnel, tid)

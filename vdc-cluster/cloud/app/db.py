@@ -149,6 +149,7 @@ class Tunnel(SQLModel, table=True):
     created: datetime = Field(default_factory=now)
     expires: datetime
     closed: bool = False
+    closed_at: datetime | None = None
 
 
 DEFAULT_FLAVORS = [

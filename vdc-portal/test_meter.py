@@ -68,6 +68,8 @@ class FakeApi(BaseHTTPRequestHandler):
         if parsed.path in ("/addon/containers", "/provider/vms") and params.get("state") == ["true"] and "tenant" in params:
             rows = [row for row in DATA[parsed.path + "?state=true"] if row["tenant"] in params["tenant"]]
             return self.reply(200 if me["role"] == "provider" else 403, rows)
+        if parsed.path in ("/provider/tunnels/usage", "/addon/containers/usage") and parsed.path in DATA:
+            return self.reply(200 if me["role"] == "provider" else 403, DATA[parsed.path])
         if self.path == "/api/metrics/usage" and self.path in DATA:
             return self.reply(200 if me["tenant"] == "tenant-a" else 403, DATA[self.path])
         if self.path in DATA:
@@ -91,8 +93,12 @@ class MeterTest(unittest.TestCase):
         cfg["db"] = os.path.join(cls.tmp, "meter.db")
         for m in cfg["metrics"]:
             m["enabled"] = True                                    # the example command too
+            # Keep coverage for deployments still using the original sampled metrics.
+            if m["name"] == "tunnels":
+                m["kind"] = "gauge"
             if m["name"] == "container-vcpu":
-                m["command"] = f"VDC_CONTAINERS={cfg['api']} {m['command']}"
+                m["kind"] = "gauge"
+                m["command"] = f"VDC_CONTAINERS={cfg['api']} python3 ../vdc-containers/examples/containers.py cpus"
         cfg["metrics"] += [
             {"name": "vcpu", "source": "vm", "value": "vcpus", "when": "running", "per": "hour", "price": 0.004},
             {"name": "volume", "source": "command", "kind": "amount", "unit": "GB", "price": 0.05,
@@ -272,6 +278,66 @@ class MeterTest(unittest.TestCase):
                 self.assertEqual({line["tenant"] for line in report["lines"]}, {"tenant-a"})
                 self.assertEqual(next(line["quantity"] for line in report["lines"] if line["metric"] == app[0]), 15)
                 self.assertNotIn("alice@example.test", json.dumps(report))
+
+    def test_duration_metrics_read_provider_and_container_lifecycle_endpoints(self):
+        cfg = M.load_config("metrics.json")
+        cfg["interval_minutes"] = 99  # irrelevant to lifecycle duration
+        metrics = {m["name"]: m for m in cfg["metrics"] if m["kind"] == "duration"}
+        window = (100, 130)
+        path = "/provider/tunnels/usage"
+        cpu_path = "/addon/containers/usage"
+        with patch.dict(DATA, {path: [{"tenant": "tenant-a", "resource": "vm1", "protocol": "http", "seconds": 7}],
+                               cpu_path: [{"tenant": "tenant-a", "resource": "ctr:web", "seconds": 3.5}]}), \
+             patch.dict(os.environ, {"VDC_CONTAINERS": self.api.base}):
+            for name, seconds in (("tunnels", 7), ("container-vcpu", 3.5)):
+                metric = metrics[name]
+                values = M.measure(metric, None, self.api, cfg, window=window)
+                self.assertEqual(len(values), 1)
+                quantity, cost = M.charge(metric, values[0][2], cfg["interval_minutes"])
+                self.assertAlmostEqual(quantity, seconds / 3600)
+                self.assertAlmostEqual(cost, seconds / 3600 * metric["price"])
+
+    def test_lifecycle_charges_use_elapsed_seconds_and_retry_independently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "metrics.json")
+            with open("metrics.json") as f:
+                cfg = json.load(f)
+            cfg["db"] = os.path.join(tmp, "meter.db")
+            cfg["metrics"] = [m for m in cfg["metrics"] if m["kind"] == "duration"]
+            with open(path, "w") as f:
+                json.dump(cfg, f)
+            cfg = M.load_config(path)
+            self.assertEqual({m["name"] for m in cfg["metrics"]}, {"tunnels", "container-vcpu"})
+            boundary = int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp())
+            def duration(metric, _snapshot, _api, _cfg, *, window, **_):
+                start, stop = window
+                if metric["name"] == "tunnels":
+                    active = max(0, min(stop, boundary + 7) - max(start, boundary - 3))
+                    return [("tenant-a", "vm1", active)]
+                active = max(0, min(stop, boundary + 2) - max(start, boundary - 6))
+                return [("tenant-a", "ctr:web", active * 0.5)]
+            logs = []
+            with patch.object(M, "measure", side_effect=duration):
+                self.assertTrue(M.collect_durations(cfg, self.api, save=False, end=boundary + 10))
+                self.assertFalse(os.path.exists(cfg["db"]))
+                self.assertEqual(M.collect_durations(cfg, self.api, end=boundary - 10), [])
+                def intermittent(metric, *args, **kwargs):
+                    if metric["name"] == "tunnels":
+                        raise RuntimeError("tunnel API offline")
+                    return duration(metric, *args, **kwargs)
+                with patch.object(M, "measure", side_effect=intermittent):
+                    rows = M.collect_durations(cfg, self.api, end=boundary + 10, log=logs.append)
+                self.assertEqual({r[0] for r in rows}, {"container-vcpu"})
+                self.assertAlmostEqual(sum(r[7] for r in rows), 4 / 3600)
+                self.assertTrue(any("tunnel API offline" in line for line in logs))
+                rows = M.collect_durations(cfg, self.api, end=boundary + 10)
+                self.assertEqual({r[0] for r in rows}, {"tunnels"})
+                self.assertAlmostEqual(sum(r[7] for r in rows), 10 / 3600)
+                self.assertEqual(M.collect_durations(cfg, self.api, end=boundary + 10), [])
+            billed = M.report(cfg, "2026-12-01", "2026-12-02", "tenant-a")
+            actual = {m["metric"]: m["cost"] for m in billed["metrics"]}
+            self.assertEqual(actual, {"tunnels": round(7 / 3600 * 10, 4),
+                                      "container-vcpu": round(1 / 3600 * 25, 4)})
 
     def test_cli_preview_and_report_in_idr(self):
         with tempfile.TemporaryDirectory() as tmp:

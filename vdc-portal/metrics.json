@@ -1,6 +1,7 @@
 {
   "api": "http://127.0.0.1:36100",
   "interval_minutes": 5,
+  "duration_interval_seconds": 15,
   "db": "state/meter-idr.db",
   "metrics": [
     {
@@ -20,7 +21,7 @@
       "label": "Public tunnels",
       "description": "each open Cloudflare tunnel, billed to its tenant",
       "source": "tunnels",
-      "kind": "gauge",
+      "kind": "duration",
       "per": "hour",
       "unit": "tunnel-hour",
       "price": 10
@@ -30,8 +31,8 @@
       "label": "Container vCPU",
       "description": "managed container service, per allocated vCPU while Docker reports it running",
       "source": "command",
-      "command": "python3 ../vdc-containers/examples/containers.py cpus",
-      "kind": "gauge",
+      "command": "python3 ../vdc-containers/examples/containers.py cpu_seconds",
+      "kind": "duration",
       "per": "hour",
       "unit": "vCPU-hour",
       "price": 25

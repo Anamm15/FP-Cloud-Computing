@@ -105,7 +105,7 @@ cloudflared --version
 
 ### Daftarkan katalog dan jalankan portal
 
-Buka Swagger di `http://<ip_hub>:36100/docs`. Ambil `access_token` akun provider dari `POST /auth/token`, lalu masukkan token saat diminta. Opsi `--with-container-host` juga membangun dan mendaftarkan `docker-alpine-322`, image VM yang sudah berisi Docker, Docker Compose, dan semua image container dalam katalog. Build pertama memerlukan internet di laptop hub dan akses `sudo` untuk mendaftarkan image ke hub. Jalankan perintah ini sebagai pengguna biasa.
+Buka Swagger di `http://<ip_hub>:36100/docs`. Ambil `access_token` akun provider dari `POST /auth/token`, lalu masukkan token saat diminta. Opsi `--with-container-host` juga membangun dan mendaftarkan `dock-alpine-322`, image VM yang sudah berisi Docker, Docker Compose, dan semua image container dalam katalog. Build pertama memerlukan internet di laptop hub dan akses `sudo` untuk mendaftarkan image ke hub. Jalankan perintah ini sebagai pengguna biasa.
 
 ```bash
 read -rsp 'Token provider: ' TOKEN
@@ -126,7 +126,14 @@ Buka `http://<ip_hub>:8080/`. Masuk sebagai provider untuk melihat node dan memb
 
 ## Fase 3 — Katalog layanan dan Container as a Service
 
-Jalankan Container API di laptop hub dari root repo pada terminal tersendiri. Pastikan `docker-alpine-322` sudah terdaftar dari Fase 2. Untuk menyiapkannya pada cluster yang sudah berjalan, jalankan `./services/catalog/prepare-container-host.sh`. Perintah `--check` di bawah memeriksa koneksi ke Cloud API dan menyiapkan kunci SSH add-on. Perintah kedua menjalankan layanan di `127.0.0.1:8091`.
+Pastikan image `dock-alpine-322` sudah terdaftar dari Fase 2. Jika image belum terdaftar, jalankan perintah berikut dari root repo di laptop hub. Packer memakai `xorriso` untuk membuat CD cloud-init saat membangun image. Skrip persiapan dijalankan sebagai pengguna biasa dan memanggil `sudo` saat perlu mengakses hub.
+
+```bash
+sudo apt install -y xorriso
+./services/catalog/prepare-container-host.sh
+```
+
+Jalankan Container API di laptop hub dari root repo pada terminal tersendiri. Perintah `--check` di bawah memeriksa koneksi ke Cloud API dan menyiapkan kunci SSH add-on. Perintah kedua menjalankan layanan di `127.0.0.1:8091`.
 
 ```bash
 ./services/catalog/start-containers.sh --api http://127.0.0.1:36100 --check
@@ -175,7 +182,9 @@ python3 vdc-portal/vdc_meter.py --check --tenant test
 python3 vdc-portal/vdc_meter.py
 ```
 
-Biarkan satu proses meter tambahan aktif. `--check` mengestimasi biaya untuk satu interval dari kondisi saat ini dan menampilkan total bulan berjalan yang sudah tercatat. Hanya proses meter yang menyimpan sampel tambahan untuk invoice. Portal dan meter harus memakai file konfigurasi yang sama. Di portal tenant, buka **Billing → Reports** untuk melihat pemakaian atau **Billing → Invoices** untuk melihat jumlah vCPU-hour container dan tunnel-hour per bulan. Buka detail invoice untuk melihat pemakaian, tarif, biaya setiap sumber daya, dan CSV dalam `IDR`. Sampel bawaan diambil setiap lima menit dan periode tagihan memakai UTC. [Metering dan billing smoke test](services/catalog/README.md#billing-and-metering)
+Untuk mengaktifkan metering durasi pada deployment yang sudah berjalan, restart Cloud API dengan `(cd vdc-cluster && sudo ./cluster.sh cloud restart)`, lalu restart Container API dan portal dengan perintah Fase 3. Jalankan meter dengan akun provider seperti di atas dan biarkan satu proses meter aktif.
+
+Container vCPU-hour dihitung dari detik berjalan menurut Docker dikalikan alokasi vCPU. Tunnel-hour dihitung dari detik sejak tunnel dibuka sampai ditutup atau kedaluwarsa. Keduanya dicatat setiap 15 detik secara bawaan. Sebagai contoh, container 0,5 vCPU yang berjalan 30 detik menghasilkan 0,004167 vCPU-hour, dan satu tunnel yang terbuka 30 detik menghasilkan 0,008333 tunnel-hour. `--check` menampilkan pemakaian durasi yang belum dicatat dan pratinjau interval untuk metrik seperti disk. Hanya proses meter yang menyimpan sampel tambahan untuk invoice. Portal dan meter harus memakai file konfigurasi yang sama. Di portal tenant, buka **Billing → Overview** untuk melihat kuantitas, tarif, dan biaya setiap metrik tambahan bulan berjalan, atau **Billing → Reports** untuk memilih periode lain. **Billing → Invoices** menampilkan biaya VM dan ringkasan semua metrik tambahan yang tercatat per bulan. Buka detail invoice untuk melihat pemakaian, tarif, biaya setiap sumber daya, dan CSV dalam `IDR`. Disk dan metrik berbasis sampel tetap memakai interval lima menit secara bawaan. Periode tagihan memakai UTC. [Metering dan billing smoke test](services/catalog/README.md#billing-and-metering)
 
 ### 4.2 Akses web publik dengan Cloudflare Quick Tunnel
 
@@ -200,7 +209,7 @@ Gunakan Quick Tunnel untuk mendemokan satu layanan HTTP dari VM tenant ke perang
    ./services/catalog/tunnel.sh open demo-tunnel 8080 1
    ```
 
-4. **Uji dan cek meter.** Salin nilai `url` dari hasil pembukaan tunnel. Buka URL di perangkat yang memakai data seluler. Halaman harus menampilkan `VDC Phase 4 tunnel OK`. Di portal, buka **Tunnels** untuk melihat port, masa berlaku, dan tarif per jam. Biarkan tunnel terbuka hingga meter Fase 4.1 mengambil sampel berikutnya. Di portal tenant, buka **Billing → Invoices** dan pilih bulan berjalan. Satu tunnel terbuka selama satu sampel lima menit menambah sekitar 0,0833 tunnel-hour dan Rp0,8333 pada baris **Public tunnels**.
+4. **Uji dan cek meter.** Salin nilai `url` dari hasil pembukaan tunnel. Buka URL di perangkat yang memakai data seluler. Halaman harus menampilkan `VDC Phase 4 tunnel OK`. Di portal, buka **Tunnels** untuk melihat port, masa berlaku, dan tarif per jam. Biarkan meter Fase 4.1 mencatat durasinya. Di portal tenant, buka **Billing → Invoices** dan pilih bulan berjalan. Tunnel yang benar-benar terbuka selama 30 detik menambah sekitar 0,0083 tunnel-hour dan Rp0,0833 pada baris **Public tunnels**.
 5. **Tutup tunnel.** Gunakan tombol **Close tunnel** di portal, atau jalankan `./services/catalog/tunnel.sh list` untuk menemukan `id` lalu `./services/catalog/tunnel.sh close ID`. Pastikan ID hilang dari daftar dan URL publik berhenti menyajikan halaman. Setelah itu hentikan proses HTTP di VM dengan `Ctrl+C` dan jalankan `unset TOKEN` pada terminal laptop hub.
 
 Jika URL belum merespons, periksa `curl -fsS http://IP_PRIVAT_VM:8080/` dari laptop hub untuk memastikan halaman dapat dijangkau. Jika origin merespons tetapi tunnel gagal, cek log di `vdc-cluster/state/cloud/tunnels/`. Cloudflared memerlukan akses keluar ke Cloudflare pada UDP `7844` untuk QUIC atau TCP `7844` untuk HTTP/2. Jika jaringan hanya mengizinkan TCP pada port tersebut, atur `CLOUD_TUNNEL_PROTOCOL=http2` lalu restart Cloud API. [Panduan firewall Cloudflare](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-with-firewall/)
@@ -292,59 +301,129 @@ Latihan IaC tersedia di panduan lab untuk [plan dan apply tiga VM](iac-lab/READM
 
 ## Fase 7 — SaaS VDC Notes
 
-VDC Notes adalah aplikasi Next.js untuk mencatat dengan akun pelanggan yang terpisah. Router PaaS meneruskan trafik ke replika aplikasi, dan PostgreSQL 16 menyimpan akun serta catatan. Gunakan akun consumer tenant SaaS untuk deploy. Pelanggan membuat akun sendiri melalui aplikasi.
+VDC Notes adalah aplikasi Next.js dengan akun pelanggan yang terpisah. Pelanggan mendaftar melalui VDC Notes dan operator deploy masuk ke CLI dengan akun consumer PaaS. Router Nginx meneruskan trafik kampus ke replika image yang dibangun dari `application/` pada port 8080. Container PostgreSQL 16 menyimpan data akun dan catatan untuk semua replika aplikasi.
 
-### Deploy awal melalui CLI
+### Status verifikasi
 
-Gunakan klien dan CLI `paas` dari Fase 6. Siapkan `curl`, `jq`, dan `openssl`. Gunakan image VDC Notes bertag SHA commit dari tahap publish workflow di bawah. Tenant memerlukan akses internet agar container host bisa menarik image, serta satu port kampus untuk aplikasi. Dari root repo, masukkan URL portal dan kredensial consumer tenant SaaS.
+Lint, pengecekan tipe, build Next.js, dan 16 unit test VDC Notes lulus di Node.js 22. Portal lokal mengembalikan HTTP 200 untuk health check PaaS dan unduhan CLI. Dua belas tes PaaS dan simulasi CLI → PaaS → Ansible lulus dengan Cloud API dan CaaS tiruan. Simulasi mencakup pembuatan storage berulang, penyuntikan `DATABASE_URL`, scaling, dan penghapusan aplikasi yang mempertahankan database.
+
+Deploy end-to-end di tenant kampus masih perlu diverifikasi. Sesi consumer lokal ditolak dan pemeriksaan manifest GHCR secara anonim untuk commit `b895a1c` mendapat respons `denied`. Gunakan sesi consumer yang valid dan image yang bisa ditarik container host untuk menjalankan uji penerimaan di bawah.
+
+### 1. Siapkan PaaS dan login sebagai consumer
+
+Di laptop hub, pastikan Cloud API, Container API, portal, dan add-on PaaS dari Fase 3 dan 6 aktif. Untuk uji awal, gunakan tenant uji dengan satu spoke `Ready`, kuota untuk satu VM `lab-container` jika belum punya host, kapasitas untuk router, replika, dan PostgreSQL, serta satu port kampus kosong. Untuk dua replika, siapkan dua spoke pada host fisik berbeda dan kuota dua VM `lab-container`. Container host perlu akses ke registry image.
+
+Di klien yang dapat menjangkau portal dan URL kampus, siapkan Python 3, `curl`, `jq`, dan `openssl`. Jalankan langkah berikut dari root repo.
 
 ```bash
-export PATH="$HOME/.local/bin:$PATH"
 read -rp 'URL portal consumer: ' VDC_PORTAL
+VDC_PORTAL="${VDC_PORTAL%/}"
+curl -fsS "$VDC_PORTAL/addon/paas/health"
+mkdir -p "$HOME/.local/bin"
+curl -fsS "$VDC_PORTAL/addon/paas/client" -o "$HOME/.local/bin/paas"
+chmod 755 "$HOME/.local/bin/paas"
+export PATH="$HOME/.local/bin:$PATH"
+
 read -rp 'Username tenant SaaS: ' VDC_USER
 read -rsp 'Password tenant SaaS: ' VDC_PASS
 printf '\n'
 export VDC_PORTAL VDC_USER VDC_PASS
+printf '%s\n' "$VDC_PASS" | paas login "$VDC_PORTAL" "$VDC_USER" --password-stdin
+paas list
 ```
 
-Buat storage internal `notes` melalui PaaS. Kemudian masukkan referensi image lengkap, misalnya `ghcr.io/<owner>/<repo>/saas:<commit-sha>`.
+`paas list` harus berhasil. Respons `[]` berarti tenant belum memiliki aplikasi.
+
+### 2. Siapkan image VDC Notes
+
+Untuk deploy manual, **pilih A atau B**, lalu jalankan pemeriksaan di C. Kedua opsi mengisi `notes_image` dengan alamat image di GitHub Container Registry (GHCR). Perintah deploy pada poin 4 memakai variabel ini untuk menentukan image yang akan dijalankan PaaS.
+
+#### A. Pakai image yang sudah diterbitkan
+
+Di GitHub, buka **Actions → Notes SaaS** dan pilih run yang job `publish`-nya berhasil. Gunakan format `ghcr.io/owner/repo/saas:SHA_COMMIT`, dengan `owner/repo` dari repo yang menjalankan workflow dalam huruf kecil dan `SHA_COMMIT` dari SHA lengkap commit run tersebut.
+
+Jalankan perintah berikut di terminal Bash yang akan dipakai untuk deploy pada poin 4. Saat prompt muncul, tempel alamat image lengkap dan tekan Enter. `read -rp` menampilkan prompt dan menyimpan jawaban ke variabel `notes_image` di terminal itu. Image sudah tersedia di GHCR, jadi langsung lanjut ke C.
 
 ```bash
-bash application/deploy/setup-database.sh
-read -rp 'Image VDC Notes: ' notes_image
-bash application/deploy/deploy.sh saas "$notes_image"
+read -rp 'Referensi image VDC Notes: ' notes_image
 ```
 
-Skrip menyiapkan satu replika pada port 8080, meminta PaaS menyuntikkan `DATABASE_URL`, dan memeriksa `/` serta `/health`. Skrip menyimpan secret sesi dan token metering di `application/deploy/.secrets/`. Versi produksi yang dibuat pertama kali lewat pipeline memakai dua replika. Jika produksinya berawal dari deploy manual satu replika, jalankan `paas scale saas 2` saat tersedia dua host fisik agar rilis berikutnya mengikuti jumlah replika itu. [Panduan deploy VDC Notes](application/README.md#6-tutorial-deploy-ke-cloud-sendiri-vdc-paas)
+#### B. Build dan terbitkan image sendiri
 
-### Verifikasi isolasi dua pelanggan
+Pakai opsi ini jika image untuk commit yang ingin dideploy belum tersedia di GHCR. Jalankan blok berikut dari root checkout commit tersebut di mesin yang punya akses Docker. Saat prompt muncul, masukkan `owner/repo` dalam huruf kecil, misalnya `anamm15/vdc-notes`.
 
-Di klien yang bisa mengakses URL kampus, jalankan pengujian dengan dua akun baru pada tenant uji.
+Blok ini menyusun `notes_image` memakai SHA dari `git rev-parse HEAD`, mengecek akses ke Docker, lalu membangun image dari folder `application/`. Setelah itu, `docker login ghcr.io` mengautentikasi akun GitHub yang punya izin publikasi dan `docker push` mengunggah image ke alamat yang tersimpan di `notes_image`. Saat Docker meminta password, masukkan PAT klasik dengan scope `write:packages`. [Panduan GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
 ```bash
+read -rp 'Repo GitHub (contoh anamm15/vdc-notes): ' ghcr_repo
+if [[ $ghcr_repo =~ ^[a-z0-9-]+/[a-z0-9._-]+$ ]]; then
+  notes_image="ghcr.io/$ghcr_repo/saas:$(git rev-parse HEAD)"
+  docker info --format '{{.ServerVersion}}' &&
+    docker build --label "org.opencontainers.image.source=https://github.com/$ghcr_repo" \
+      -t "$notes_image" application/ &&
+    docker login ghcr.io &&
+    docker push "$notes_image"
+else
+  printf '%s\n' 'Masukkan owner/repo dalam huruf kecil, misalnya anamm15/vdc-notes.' >&2
+fi
+```
+
+Jika `docker info` mendapat `permission denied` pada `/var/run/docker.sock`, gunakan akun yang sudah memiliki akses Docker. Pada Linux lab dengan socket milik grup `docker`, admin mesin dapat menambahkan akun lewat `sudo usermod -aG docker "$USER"`. Keluar lalu masuk kembali ke sesi Linux dan ulangi `docker info` sebelum build.
+
+#### C. Cek akses image sebelum deploy
+
+Setelah A atau B, jalankan blok berikut di terminal dengan Docker CLI dan `notes_image` yang sudah terisi. Blok ini memeriksa apakah GHCR menyediakan manifest untuk tag tersebut secara anonim. Docker memakai konfigurasi sementara yang kosong supaya pemeriksaan berjalan tanpa kredensial. Pemeriksaan yang berhasil selesai tanpa output karena manifest diarahkan ke `/dev/null`. Jika GHCR mengembalikan `denied`, periksa tag dan visibility package. Container host harus bisa menarik image secara anonim. [Akses package GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#about-the-container-registry)
+
+```bash
+(
+  registry_config=$(mktemp -d)
+  trap 'rmdir "$registry_config"' EXIT
+  docker --config "$registry_config" manifest inspect "$notes_image" >/dev/null
+)
+```
+
+Setelah pemeriksaan berhasil, lanjut ke poin 3. Jika berpindah mesin atau membuka terminal Bash baru untuk poin 4, jalankan kembali perintah `read -rp` dari opsi A dan masukkan alamat image yang sama.
+
+### 3. Buat container storage PostgreSQL
+
+```bash
+export PAAS_STORAGE=notes
+paas storage create "$PAAS_STORAGE"
+```
+
+Tunggu sampai job selesai dan output menunjukkan `engine: postgresql`, `container: paasdb-notes`, dan `state: running`. PaaS membuat container dari `postgres:16-alpine` dengan 0,5 vCPU dan 256 MB RAM. CaaS memetakan port container 5432 ke port host di jaringan internal tenant. Menjalankan perintah yang sama memakai kembali container dan kredensial yang sudah ada. Skrip `bash application/deploy/setup-database.sh` juga dapat menjalankan langkah ini sekaligus login. [Storage PostgreSQL PaaS](iac-lab/paas/README.md#storage-postgresql)
+
+### 4. Deploy aplikasi dengan binding storage
+
+```bash
+bash application/deploy/deploy.sh saas "$notes_image" 1
+```
+
+Skrip menyiapkan `SESSION_SECRET` dan `METRICS_TOKEN` yang stabil di `application/deploy/.secrets/`. Skrip membuat JSON sementara dengan kedua nilai itu dan menjalankan `paas deploy saas IMAGE --port 8080 --replicas 1 --storage notes --env-file FILE_JSON`. PaaS memilih storage milik tenant yang sedang login, lalu menyuntikkan `DATABASE_URL` ke setiap replika. Simpan salinan kedua secret untuk deploy dari mesin lain dan untuk metering. [Panduan deploy VDC Notes](application/README.md#6-tutorial-deploy-ke-cloud-sendiri-vdc-paas)
+
+### 5. Verifikasi aplikasi, isolasi pelanggan, dan persistensi
+
+Di klien kampus, periksa satu replika `running` dan pastikan image yang tampil sesuai dengan tag yang dipilih. Endpoint `/` menguji akses ke aplikasi. Endpoint `/health` harus menjawab HTTP 200 dengan isi `ok` setelah query ke PostgreSQL berhasil.
+
+```bash
+paas list saas | jq '.[0] | {url, replicas}'
 notes_url=$(paas list saas | jq -er '.[0].url')
+curl -fsS --max-time 15 -o /dev/null -w 'HTTP %{http_code}\n' "$notes_url/"
+curl -fsS --max-time 15 "$notes_url/health"
 python3 application/tests/check_isolation.py "$notes_url"
 ```
 
-Hasil `PASS` berarti PostgreSQL sehat, masing-masing akun hanya melihat catatannya, dan percobaan membaca, mengubah, atau menghapus catatan akun lain mendapat HTTP 404.
+Hasil `PASS` membuktikan bahwa dua akun uji hanya bisa melihat catatannya sendiri. Permintaan membaca, mengubah, atau menghapus catatan akun lain harus mendapat HTTP 404. Jika aplikasi gagal, gunakan `paas logs saas`. Jika `/health` mengembalikan 503, periksa status dan log `paasdb-notes` di portal CaaS.
 
-### Rilis staging dan produksi
+Untuk membuktikan persistensi, buat satu catatan dengan akun uji melalui browser. Dengan dua host fisik tersedia, tambah replika dan periksa bahwa URL tetap sama, kedua replika `running`, dan `physical_host_id` berbeda.
 
-Gunakan workflow [Notes SaaS](.github/workflows/notes-saas.yml) di repo ini. Siapkan runner Linux self-hosted berlabel `vdc` dengan Docker, akses ke GHCR, portal PaaS, dan URL kampus. Buat GitHub Environments `notes-staging` dan `notes-production`, lalu isi pengaturan berikut untuk masing-masing environment.
+```bash
+paas scale saas 2
+paas list saas | jq -e --arg url "$notes_url" '
+  .[0] | .url == $url and (.replicas | length) == 2
+  and all(.replicas[]; .state == "running" and .physical_host_id != null)
+  and ([.replicas[].physical_host_id] | unique | length) == 2
+'
+```
 
-| Jenis | Nama | Isi |
-| --- | --- | --- |
-| Variable | `PAAS_ENDPOINT` | URL portal yang bisa dijangkau runner |
-| Secret | `VDC_USER`, `VDC_PASS` | Kredensial consumer tenant tujuan |
-| Secret | `SESSION_SECRET` | Secret sesi yang stabil, minimal 32 karakter |
-| Secret | `METRICS_TOKEN` | Token tetap untuk meter SaaS |
-
-1. Pull request ke `main` menjalankan lint, pengecekan tipe, dan unit test. Push ke `main` yang lulus tes memublikasikan image bertag SHA commit ke GHCR. Pastikan package bisa ditarik secara anonim oleh container host.
-2. Staging menggunakan aplikasi `saas-staging` dan storage `notes-stage`. Pipeline memeriksa respons HTTP 200 pada `/health` dan `/login`.
-3. Produksi menggunakan aplikasi `saas`, storage `notes`, dan image yang sama dengan staging. Pipeline memeriksa URL dan image tiap replika. Jika ada lebih dari satu replika, setiap replika harus berjalan di host fisik berbeda. Jika rollout atau verifikasi gagal dan ada revisi sebelumnya, pipeline mencoba memulihkan image sebelumnya.
-
-Jika pipeline melanjutkan deploy manual pada tenant yang sama, gunakan secret yang sudah aktif dan pastikan staging memiliki storage sendiri. Simpan hasil workflow, SHA image produksi, dan hasil pengecekan `/health` sebagai bukti. [Konfigurasi dan verifikasi pipeline](application/README.md#pipeline-cicd-fase-7-poin-2)
-
-### Cadangan dan metering
-
-Dengan kredensial tenant SaaS yang sama, jalankan `bash application/deploy/backup.sh` dari root repo untuk menyimpan dump PostgreSQL ke `application/deploy/backups/`. Ikuti prosedur pemulihan jika spoke yang menampung database hilang. Untuk memantau jumlah request, catatan, dan pemakaian storage per pelanggan, hubungkan endpoint `/api/metrics/usage` ke meter dengan `METRICS_TOKEN`. [Prosedur backup dan pemulihan](application/README.md#7-backup--recovery-saat-spoke-hilang) · [Konfigurasi meter SaaS](vdc-portal/README.md#uji-metering-paas-dan-saas)
+Buka kembali catatan tadi. Untuk menguji restart storage di tenant uji, pilih **Containers → Restart** pada `paasdb-notes`. Setelah `/health` kembali HTTP 200, login kembali dan pastikan catatan yang sama masih dapat dibaca. Rollout, scaling, dan penghapusan aplikasi mempertahankan PostgreSQL. Storage berada pada host database dan tetap memerlukan backup untuk pemulihan jika container, disk, atau spoke hilang.

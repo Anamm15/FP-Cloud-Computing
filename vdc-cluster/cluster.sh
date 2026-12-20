@@ -1585,7 +1585,7 @@ UNIT
 cmd_cloud() {
   [ "$HOST_ROLE" = main ] || die "the cloud API runs on the main PC (it drives the hub)"
   mkdir -p "$CST" "$LOGS/cloud"; chmod 700 "$CST"
-  local p pid i
+  local p pid i state
   case ${1:-status} in
     install)
       echo "== cloud install: Python environment, Redis, cloudflared, database and secrets, all in state/cloud/"
@@ -1614,7 +1614,13 @@ cmd_cloud() {
       fi
       for p in $CLOUD_PROCS; do
         if cloud_systemd "$p"; then echo "  $p  runs under systemd (vdc-cloud-$p)"; continue; fi
-        if pid=$(cloud_pid "$p"); then echo "  $p  already running (pid $pid)"; continue; fi
+        if pid=$(cloud_pid "$p"); then
+          if [ "$p" = redis ] && ! redis_up; then
+            die "private Redis (pid $pid) is running but does not answer; run cloud restart"
+          fi
+          echo "  $p  already running (pid $pid)"
+          continue
+        fi
         # shellcheck disable=SC2046
         (cd "$CLOUD" && set -a && . "$CST/cloud.env" && set +a &&
           exec setsid $(cloud_cmd "$p") >>"$LOGS/cloud/$p.log" 2>&1 </dev/null) &
@@ -1636,7 +1642,18 @@ cmd_cloud() {
     stop)
       tunnels_stop
       for p in $(echo "$CLOUD_PROCS" | tr ' ' '\n' | tac); do    # Redis last
-        if pid=$(cloud_pid "$p"); then kill "$pid" 2>/dev/null || true; echo "  $p  stopped"; fi
+        if pid=$(cloud_pid "$p"); then
+          kill "$pid" 2>/dev/null || true
+          for i in $(seq 50); do
+            state=$(ps -o stat= -p "$pid" || true)
+            case "$state" in ""|Z*) break ;; esac
+            sleep 0.2
+          done
+          case "$state" in
+            ""|Z*) echo "  $p  stopped" ;;
+            *) die "$p (pid $pid) did not stop; see logs/cloud/$p.log" ;;
+          esac
+        fi
         rm -f "$CST/$p.pid"
       done
       want_set cloud down ;;

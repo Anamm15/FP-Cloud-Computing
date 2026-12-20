@@ -15,8 +15,8 @@ fi
 
 host_image=$(jq -er '.host_image' "$catalog_dir/container-host.json")
 base_image=$(jq -er '.host_base_image' "$catalog_dir/container-host.json")
-if [[ ! $host_image =~ ^[a-z][a-z0-9-]{0,30}$ || ! $base_image =~ ^[a-z][a-z0-9-]{0,30}$ ]]; then
-    echo "Invalid host_image or host_base_image in container-host.json." >&2
+if [[ ! $host_image =~ ^[a-z][a-z0-9-]{0,15}$ || ! $base_image =~ ^[a-z][a-z0-9-]{0,15}$ ]]; then
+    echo "Invalid host_image or host_base_image in container-host.json (lowercase letters, digits, hyphens, max 16, starts with a letter)." >&2
     exit 2
 fi
 base_url=$(jq -er --arg name "$base_image" '.[] | select(.name == $name) | .url' "$catalog_dir/images.json")

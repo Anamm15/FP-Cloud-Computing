@@ -410,6 +410,11 @@ function meterNotice(a) {
   return "";
 }
 const vmLabel = vm => vm === "-" ? "(tenant-wide)" : vm;
+const addonQuantity = l => `${num(l.quantity, 4)} ${l.unit}`;
+function currentMetricRows(report, defs) {
+  const recorded = new Map(report.metrics.map(l => [l.metric, l]));
+  return [...report.metrics, ...(defs?.metrics || []).filter(m => !recorded.has(m.name))];
+}
 // Invoices use the effective rate from stored samples, including after a price change.
 function addonRate(l) {
   const price = l.unit_price ?? (l.quantity ? l.cost / l.quantity : null);
@@ -714,6 +719,16 @@ async function route(soft = false) {
   }
 }
 window.addEventListener("hashchange", () => route());
+let billingRefreshPending = false;
+setInterval(async () => {
+  if (!S.me || !S.addon || document.hidden || billingRefreshPending || S.holdRefresh ||
+      $("#main").contains(document.activeElement) || !$("#modal").classList.contains("hidden")) return;
+  const {path} = parseHash();
+  if (!["/billing", "/billing/invoices", "/billing/invoices/" + monthRange(0).key].includes(path)) return;
+  billingRefreshPending = true;
+  try { await route(true); }
+  finally { billingRefreshPending = false; }
+}, 15000);
 
 /* ================================================================= global event handling */
 const ACT = {};             // data-act="name" -> ACT.name(dataset, element, event)
@@ -1646,10 +1661,11 @@ async function runRate(tenant) {      // cost per hour of the VMs running now (p
 async function billingOverview(_, q) {
   const tenant = isCons() ? null : q.tenant || "";
   const m = monthRange(0), lm = monthRange(-1);
-  const [mtd, last, d30raw, rr, names, aM, aL, a30] = await Promise.all([usage({since: m.since, tenant}), soft(usage({since: lm.since, until: lm.until, tenant})),
+  const [mtd, last, d30raw, rr, names, aM, aL, a30, defs] = await Promise.all([usage({since: m.since, tenant}), soft(usage({since: lm.since, until: lm.until, tenant})),
     soft(costSeries({since: daysAgo(29), tenant})), runRate(tenant), isCons() ? [] : soft(tenantNames()),
-    soft(addonUsage({since: m.since, tenant})), soft(addonUsage({since: lm.since, until: lm.until, tenant})), soft(addonUsage({since: daysAgo(30), tenant}))]);
+    soft(addonUsage({since: m.since, tenant})), soft(addonUsage({since: lm.since, until: lm.until, tenant})), soft(addonUsage({since: daysAgo(30), tenant})), addonDefs()]);
   const A = addonOk(aM), d30 = withAddonDays(d30raw, a30);
+  const prices = isCons() ? "#/billing/pricing" : isProv() ? "#/flavors" : "";
   const elapsedH = (Date.now() - m.start) / 3600000;
   const rateNow = rr ? rr.rate : (elapsedH ? mtd.total_cost / elapsedH : 0);
   const costNow = mtd.total_cost + addonCost(A);
@@ -1674,10 +1690,14 @@ async function billingOverview(_, q) {
   <div class="card" style="margin-top:16px"><h2>Daily cost, last 30 days</h2>${failed(d30) ? errorBox(d30.__error) : costChart(d30)}</div>
   <div class="grid"><div class="card"><h2>${isCons() || tenant ? "Cost by VM" : "Cost by tenant"}, this month</h2>
       ${hbars((isCons() || tenant ? both("vm") : both("tenant").map(x => ({...x, href: isProv() ? `#/billing?tenant=${enc(x.label)}` : undefined}))).slice(0, 10))}</div>
-    <div class="card"><h2>VM hours by machine type, this month</h2>${hbars(grp(mtd.lines, "flavor"))}</div>
-    ${A ? html`<div class="card"><h2>Additional metrics, this month</h2>${hbars(A.metrics.map(x => ({label: x.label, v: x.cost})))}
-      <div class="small muted" style="margin-top:6px">${A.metrics.map(x => `${x.label}: ${num(x.quantity, 3)} ${x.unit}`).join(" · ") || "nothing metered yet"}</div>
-      ${isCons() ? html`<a class="small" href="#/billing/pricing">Prices →</a>` : isProv() ? html`<a class="small" href="#/flavors">Prices →</a>` : ""}</div>` : ""}</div>
+    <div class="card"><h2>VM hours by machine type, this month</h2>${hbars(grp(mtd.lines, "flavor"))}</div></div>
+  ${A ? tcard("Additional metrics, this month", prices ? html`<a class="small" href="${prices}">Prices →</a>` : "", table([
+    {h: "Metric", f: l => l.label},
+    {h: "Quantity", cls: "right", f: l => l.quantity == null ? html`<span class="muted">No usage recorded</span>` : addonQuantity(l)},
+    {h: "Rate", cls: "right", f: l => l.quantity == null ? `${rate(l.price)} / ${l.unit}` : addonRate(l)},
+    {h: "Cost", cls: "right", f: l => l.cost == null ? "—" : money(l.cost, 4)}], currentMetricRows(A, defs),
+    {empty: "No additional usage recorded for this period.", foot: [
+      {v: "Additional subtotal"}, {v: ""}, {v: ""}, {v: money(A.total_cost, 4), cls: "right"}]})) : ""}
   ${note(html`VM compute is charged from samples taken while the VM is running.
     ${A ? "Allocated disk can still accrue charges after a VM stops. Open tunnels and tenant internet access are metered separately." : ""}`)}`;
 }
@@ -1753,10 +1773,13 @@ ACT["csv-report"] = () => {
 
 async function invoicesPage(_, q) {
   const tenant = isCons() ? S.me.tenant : q.tenant || "";
-  const names = isCons() ? [] : await soft(tenantNames());
   const months = [0, -1, -2, -3, -4, -5].map(monthRange);
-  const [totals, extra] = await Promise.all([Promise.all(months.map(m => soft(usage({since: m.since, until: m.until, tenant: tenant || undefined})))),
-    Promise.all(months.map(m => soft(addonUsage({since: m.since, until: m.until, tenant: tenant || undefined}))))]);
+  const [names, totals, extra, defs] = await Promise.all([
+    isCons() ? [] : soft(tenantNames()),
+    Promise.all(months.map(m => soft(usage({since: m.since, until: m.until, tenant: tenant || undefined})))),
+    Promise.all(months.map(m => soft(addonUsage({since: m.since, until: m.until, tenant: tenant || undefined})))),
+    addonDefs(),
+  ]);
   return html`${pageHead("Invoices", isCons() ? "" : html`<select class="inp" style="width:auto" data-change="bill-tenant"><option value="">All tenants</option>
       ${failed(names) ? "" : names.map(n => html`<option ${n === tenant ? "selected" : ""}>${n}</option>`)}</select>`, "Billing")}
     ${meterNotice(extra[0]) ? note(meterNotice(extra[0]), "warn") : ""}
@@ -1764,16 +1787,21 @@ async function invoicesPage(_, q) {
     ${tcard("", "", table([{h: "Invoice", f: x => html`<a href="#/billing/invoices/${x.m.key}${!isCons() && tenant ? "?tenant=" + enc(tenant) : ""}"><b>${invNo(tenant, x.m.key)}</b></a>`},
       {h: "Period", f: x => x.m.label}, {h: "Status", f: x => x.i === 0 ? pill("open (month running)", "warn") : pill("closed", "ok")},
       {h: "VM hours", cls: "right", f: x => failed(x.r) ? "—" : num(sum(x.r.lines, l => l.vm_hours))},
-      {h: "Container vCPU-hours", cls: "right", f: x => invoiceMetricQuantity(x.a, "container-vcpu")},
-      {h: "Tunnel-hours", cls: "right", f: x => invoiceMetricQuantity(x.a, "tunnels")},
+      {h: "VM compute", cls: "right", f: x => failed(x.r) ? "—" : money(x.r.total_cost)},
+      {h: "Additional metrics", f: x => invoiceMetrics(x.a, x.i === 0 ? defs : null)},
       {h: "Amount", cls: "right", f: x => failed(x.r) || failed(x.a)
         ? html`<span class="small" style="color:var(--err)">${failed(x.r) ? x.r.__error : "Additional usage unavailable"}</span>`
         : html`<b>${money(x.r.total_cost + addonCost(x.a))}</b>`}],
       months.map((m, i) => ({m, i, r: totals[i], a: extra[i]}))))}`;
 }
-function invoiceMetricQuantity(report, name) {
-  if (!addonOk(report) || report.last_sample_at === null) return "—";
-  return num(report.metrics.find(m => m.metric === name)?.quantity || 0, 4);
+function invoiceMetrics(report, defs) {
+  if (failed(report)) return html`<span class="small muted">Unavailable</span>`;
+  if (!report) return html`<span class="small muted">Meter disabled</span>`;
+  const rows = currentMetricRows(report, defs);
+  if (!rows.length) return html`<span class="small muted">No additional usage recorded</span>`;
+  return html`${rows.map(l => html`<div class="small">${l.label}
+    <span class="muted">· ${l.quantity == null ? "No usage recorded" : `${addonQuantity(l)} · ${money(l.cost, 4)}`}</span></div>`)}
+    <div class="small"><b>Subtotal ${money(report.total_cost, 4)}</b></div>`;
 }
 function vmUnitPrice(l) {
   const price = l.minutes ? l.cost * 60 / l.minutes : l.vm_hours ? l.cost / l.vm_hours : null;
@@ -1786,7 +1814,8 @@ async function invoiceView({month}, q) {
   const m = monthOf(month);
   const [r, info, ax] = await Promise.all([usage({since: m.since, until: m.until, tenant: tenant || undefined}),
     isCons() ? soft(api("/tenant/me")) : isProv() && tenant ? soft(api(`/provider/tenants/${enc(tenant)}`)) : null,
-    soft(addonUsage({since: m.since, until: m.until, tenant: tenant || undefined}))]);
+    soft(addonUsage({since: m.since, until: m.until, tenant: tenant || undefined})),
+    addonDefs()]);
   const A = addonOk(ax), alines = A ? [...A.lines].sort((a, b) => a.tenant.localeCompare(b.tenant) || a.label.localeCompare(b.label) || a.vm.localeCompare(b.vm)) : [];
   const lines = [...r.lines].sort((a, b) => a.tenant.localeCompare(b.tenant) || a.vm.localeCompare(b.vm));
   const open = monthRange(0).key === month;
@@ -1811,7 +1840,7 @@ async function invoiceView({month}, q) {
       {empty: "No metered usage in this period.", foot: [{v: A || failed(ax) ? "VM subtotal" : "Total"}, ...Array(tenant ? 3 : 4).fill({v: ""}), {v: money(r.total_cost), cls: "right"}]})}
     ${A ? html`<h3 style="margin-top:24px">Additional metrics</h3>
       ${table([!tenant && {h: "Tenant", f: l => l.tenant}, {h: "Item", f: l => l.label}, {h: "Resource", f: l => vmLabel(l.vm)},
-        {h: "Quantity", cls: "right", f: l => `${num(l.quantity, 4)} ${l.unit}`},
+        {h: "Quantity", cls: "right", f: l => addonQuantity(l)},
         {h: "Rate", cls: "right", f: l => addonRate(l)},
         {h: "Amount", cls: "right", f: l => money(l.cost, 4)}].filter(Boolean), alines,
         {empty: "Nothing metered by the add-on in this period.", foot: [{v: "Additional metrics"}, ...Array(tenant ? 3 : 4).fill({v: ""}), {v: money(A.total_cost), cls: "right"}]})}

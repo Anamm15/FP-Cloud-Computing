@@ -233,7 +233,7 @@ API. Create one for it in the console (Accounts → Create account, role provide
 ```sh
 export VDC_METER_USER=meter VDC_METER_PASSWORD='<its password>'
 python3 vdc_meter.py --check --tenant tenant-a  # preview one round in IDR without saving
-python3 vdc_meter.py                  # every interval_minutes, until stopped
+python3 vdc_meter.py                  # collect sampled and lifecycle usage until stopped
 python3 portal.py --api http://<lab-pc>:36100 --meter-config metrics.json
 ```
 
@@ -242,8 +242,11 @@ password from a file instead of the environment. `--report --since 2026-11-01 --
 prints the totals as JSON with `currency: IDR`. See the [billing smoke test](../services/catalog/README.md#billing-smoke-test)
 for expected amounts and a comparison with the portal.
 
-Like the kit's meter, it counts what it sees on each round. While the meter is not running,
-nothing is metered.
+Sampled metrics use `interval_minutes`. Lifecycle metrics use the actual seconds between
+start and stop, collected every `duration_interval_seconds` (15 by default). Container usage
+multiplies running seconds by allocated vCPUs, and tunnel usage is capped at closure or expiry.
+A saved cursor per metric avoids billing the same time twice. The first run starts at the
+current time. Catch-up for containers depends on the Docker history still available.
 
 ### metrics.json
 

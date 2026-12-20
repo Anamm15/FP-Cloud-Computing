@@ -20,10 +20,17 @@ def get(base, path, params):
         return json.load(response)
 
 what = sys.argv[1] if len(sys.argv) > 1 else "cpus"
+base = os.environ.get("VDC_CONTAINERS", "http://127.0.0.1:8091")
+if what == "cpu_seconds":
+    window = {"since": os.environ["VDC_METER_SINCE"], "until": os.environ["VDC_METER_UNTIL"]}
+    for row in get(base, "/addon/containers/usage", window):
+        print(row["tenant"], row["resource"], row["seconds"])
+    sys.exit(0)
+
 params = {"state": "true"}
 if tenant := os.environ.get("VDC_METER_TENANT"):
     params["tenant"] = tenant
-containers = get(os.environ.get("VDC_CONTAINERS", "http://127.0.0.1:8091"), "/addon/containers", params)
+containers = get(base, "/addon/containers", params)
 
 unreachable = []
 for c in containers:

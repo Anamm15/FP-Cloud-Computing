@@ -16,6 +16,12 @@ for image in "$@"; do
   [[ $image =~ ^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,199}$ ]] || { echo "invalid container image: $image" >&2; exit 1; }
 done
 command -v packer >/dev/null || { echo "error: packer is not installed"; exit 1; }
+if ! command -v xorriso >/dev/null && ! command -v mkisofs >/dev/null &&
+   ! command -v hdiutil >/dev/null && ! command -v oscdimg >/dev/null; then
+  echo "error: Packer needs an ISO tool for the cloud-init CD (xorriso, mkisofs, hdiutil, or oscdimg)." >&2
+  echo "On Ubuntu or Debian, install xorriso with: sudo apt install xorriso" >&2
+  exit 1
+fi
 st=$(readlink -f "$here/..")/state
 PK=$st/packer
 output=${VDC_CONTAINER_HOST_OUTPUT:-$st/image/docker-alpine.qcow2}

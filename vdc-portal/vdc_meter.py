@@ -63,6 +63,9 @@ def load_config(path):
     base = os.path.dirname(os.path.abspath(path))
     cfg.setdefault("api", os.environ.get("VDC_API", "http://127.0.0.1:36100"))
     cfg.setdefault("interval_minutes", 5)
+    interval = cfg.setdefault("duration_interval_seconds", 15)
+    if type(interval) is not int or interval <= 0:
+        raise SystemExit("vdc-meter: duration_interval_seconds must be a positive integer")
     db = cfg.get("db", "state/meter-idr.db")
     cfg["db"] = db if os.path.isabs(db) else os.path.join(base, db)
     cfg["vm_flavors"] = (
@@ -84,8 +87,10 @@ def load_config(path):
         src = m.get("source")
         if src not in SOURCES:
             raise SystemExit(f"vdc-meter: metric {n}: source must be one of {', '.join(SOURCES)}")
-        if m["kind"] not in ("gauge", "amount", "counter"):
-            raise SystemExit(f"vdc-meter: metric {n}: kind must be gauge, amount or counter")
+        if m["kind"] not in ("gauge", "amount", "counter", "duration"):
+            raise SystemExit(f"vdc-meter: metric {n}: kind must be gauge, amount, counter or duration")
+        if m["kind"] == "duration" and src not in ("tunnels", "command"):
+            raise SystemExit(f"vdc-meter: metric {n}: duration requires source tunnels or command")
         if m["kind"] == "counter" and src != "command":
             raise SystemExit(f"vdc-meter: metric {n}: counter requires source command")
         if m["per"] not in ("hour", "month"):
@@ -175,12 +180,17 @@ def vm_selected(v, when):
     return when == "always" or (when == "running" and running) or (when == "stopped" and not running)
 
 
-def measure(m, snap, api, cfg, log=print, tenant_filter=None):
+def measure(m, snap, api, cfg, log=print, tenant_filter=None, window=None):
     """Measurements for one metric; counter commands also return an epoch."""
     src, out = m["source"], []
     if src == "vm":
         val = m.get("value", "count")
         out = [(v["tenant"], v["name"], float(v[val])) for v in snap["vms"] if vm_selected(v, m["when"])]
+    elif src == "tunnels" and window:
+        since, until = (iso(datetime.fromtimestamp(t, timezone.utc)) for t in window)
+        params = urllib.parse.urlencode({"since": since, "until": until})
+        out = [(t["tenant"], t["resource"], t["seconds"]) for t in api.get("/provider/tunnels/usage?" + params)
+               if not m.get("protocol") or t["protocol"] == m["protocol"]]
     elif src == "tunnels":
         n = defaultdict(int)
         for t in api.get("/provider/tunnels"):
@@ -205,6 +215,8 @@ def measure(m, snap, api, cfg, log=print, tenant_filter=None):
         env = dict(os.environ, VDC_API=cfg["api"], VDC_TOKEN=api.token or "", VDC_METRIC=m["name"],
                    VDC_METER_TENANT=tenant_filter or "",
                    VDC_INTERVAL_MINUTES=str(cfg["interval_minutes"]))
+        if window:
+            env.update(VDC_METER_SINCE=str(window[0]), VDC_METER_UNTIL=str(window[1]))
         r = subprocess.run(m["command"], shell=True, capture_output=True, text=True, timeout=m.get("timeout", 120),
                            env=env, cwd=HERE)
         if r.returncode:
@@ -237,7 +249,9 @@ def measure(m, snap, api, cfg, log=print, tenant_filter=None):
 
 def charge(m, value, minutes):
     """(quantity in the metric's unit, cost) for one value over one round"""
-    if m["kind"] in ("amount", "counter"):
+    if m["kind"] == "duration":
+        q = value / 3600 / (HOURS_PER_MONTH if m["per"] == "month" else 1)
+    elif m["kind"] in ("amount", "counter"):
         q = value
     else:                                                    # a level held for `minutes`
         q = value * minutes / 60 / (HOURS_PER_MONTH if m["per"] == "month" else 1)
@@ -258,6 +272,7 @@ create table if not exists counter_state (
   metric text not null, tenant text not null, vm text not null,
   total integer not null, epoch text not null, observed_ns integer not null,
   primary key (metric, tenant, vm));
+create table if not exists duration_cursor (metric text primary key, until_epoch integer not null);
 """
 
 
@@ -302,7 +317,7 @@ def sample_once(cfg, api, save=True, log=print, tenant_filter=None):
     snap = snapshot(api, cfg.get("vm_flavors"))
     measurements = []
     for m in cfg.get("metrics", []):
-        if not m.get("enabled", True):
+        if not m.get("enabled", True) or m["kind"] == "duration":
             continue
         observed_ns = time.time_ns()
         try:
@@ -331,6 +346,58 @@ def sample_once(cfg, api, save=True, log=print, tenant_filter=None):
         return priced_rows(measurements, minutes, c if has_counters else None, save=False)
     finally:
         c.close()
+
+
+def collect_durations(cfg, api, save=True, log=print, tenant_filter=None, end=None):
+    """Record completed time windows once per metric, with independent retry cursors."""
+    metrics = [m for m in cfg.get("metrics", []) if m["kind"] == "duration" and m.get("enabled", True)]
+    if not metrics:
+        return []
+    # A small lag keeps events from the current second out of both Docker and the ledger.
+    end = int(time.time()) - 2 if end is None else end
+    if save:
+        if tenant_filter:
+            raise ValueError("duration collection must record all tenants")
+        with closing(connect(cfg["db"])) as c, c:
+            c.executemany("insert or ignore into duration_cursor values (?, ?)", [(m["name"], end) for m in metrics])
+    cursors = {}
+    if os.path.exists(cfg["db"]):
+        path = Path(cfg["db"]).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(path, uri=True, timeout=10)) as c:
+            if c.execute("select 1 from sqlite_master where name='duration_cursor'").fetchone():
+                cursors = dict(c.execute("select metric, until_epoch from duration_cursor"))
+    collected = []
+    for m in metrics:
+        start = cursors.get(m["name"], end - cfg.get("duration_interval_seconds", 15))
+        while start < end:
+            # Assign each interval to its UTC day, including runs that cross a billing month.
+            stop = min(end, (start // 86400 + 1) * 86400)
+            try:
+                values = measure(m, None, api, cfg, log=log, tenant_filter=tenant_filter, window=(start, stop))
+                seconds = defaultdict(float)
+                for tenant, resource, value in values:
+                    if not math.isfinite(value) or value < 0:
+                        raise ValueError("duration source returned invalid seconds")
+                    if value and (not tenant_filter or tenant == tenant_filter):
+                        seconds[tenant, resource] += value
+            except Exception as e:
+                log(f"{iso(utcnow())} duration metric {m['name']}: {e}")
+                break
+            rows = priced_rows([(m, 0, [(t, r, v) for (t, r), v in seconds.items()])], 0, None, save=False)
+            if save:
+                with closing(connect(cfg["db"])) as c, c:
+                    # Compare the cursor again after the network request so concurrent collectors cannot double charge.
+                    advanced = c.execute("update duration_cursor set until_epoch=? where metric=? and until_epoch=?",
+                                         (stop, m["name"], start))
+                    if not advanced.rowcount:
+                        break
+                    ts = iso(datetime.fromtimestamp(stop - 1, timezone.utc))
+                    rid = c.execute("insert into round (ts, minutes) values (?, ?)", (ts, (start - stop) / 60)).lastrowid
+                    c.executemany("insert into sample values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                  [(rid, *row) for row in rows])
+            collected.extend(rows)
+            start = stop
+    return collected
 
 
 # ------------------------------------------------------------------------------------ reporting
@@ -368,12 +435,31 @@ def report(cfg, since=None, until=None, tenant=None):
                          args[:2]).fetchone()
         if last:
             out["last_sample_at"] = last[2]
+        gauge_round = c.execute("select id, minutes from round where ts >= ? and ts < ? and minutes > 0 "
+                                "order by ts desc, id desc limit 1", args[:2]).fetchone()
+        if gauge_round:
             q2 = "select coalesce(sum(cost), 0) from sample where round_id = ? and kind = 'gauge'"
-            a2 = [last[0]]
+            lifecycle = [m["name"] for m in cfg.get("metrics", []) if m["kind"] == "duration"]
+            if lifecycle:
+                q2 += " and metric not in (" + ",".join("?" for _ in lifecycle) + ")"
+            a2 = [gauge_round[0], *lifecycle]
             if tenant:
                 q2 += " and tenant = ?"
                 a2.append(tenant)
-            out["rate_per_hour"] = round(c.execute(q2, a2).fetchone()[0] / (last[1] / 60), 6)
+            out["rate_per_hour"] = c.execute(q2, a2).fetchone()[0] / (gauge_round[1] / 60)
+        if c.execute("select 1 from sqlite_master where name='duration_cursor'").fetchone():
+            for metric, end in c.execute("select metric, until_epoch from duration_cursor"):
+                ts = iso(datetime.fromtimestamp(end - 1, timezone.utc))
+                if not args[0] <= ts < args[1]:
+                    continue
+                sql = ("select coalesce(sum(s.cost * -60 / r.minutes), 0) from sample s "
+                       "join round r on r.id = s.round_id where r.minutes < 0 and r.ts = ? and s.metric = ?")
+                values = [ts, metric]
+                if tenant:
+                    sql += " and s.tenant = ?"
+                    values.append(tenant)
+                out["rate_per_hour"] += c.execute(sql, values).fetchone()[0]
+        out["rate_per_hour"] = round(out["rate_per_hour"], 6)
     r4 = lambda d: {**d, "quantity": round(d["quantity"], 4), "cost": round(d["cost"], 4)}
     out["lines"] = [dict(r4(v), unit_price=round(v["cost"] / v["quantity"], 6) if v["quantity"] else None)
                     for _, v in sorted(lines.items())]
@@ -443,27 +529,46 @@ def main():
             raise SystemExit(f"vdc-meter: the API at {cfg['api']} does not answer ({getattr(e, 'reason', e)})")
     if a.check:
         rows = sample_once(cfg, api, save=False, tenant_filter=a.tenant)
+        durations = collect_durations(cfg, api, save=False, tenant_filter=a.tenant)
         print("Preview of additional metrics for one sampling interval. No sample is saved.")
         cost_header = f"COST ({CURRENCY})"
         print(f"{'METRIC':14} {'TENANT':14} {'RESOURCE':12} {'VALUE':>10} {'QUANTITY':>12} {'UNIT':14} {cost_header:>12}")
         for name, _, unit, _, t, vm, value, q, _, cost in rows:
             print(f"{name:14} {t:14} {vm:12} {value:10.3f} {q:12.6f} {unit:14} {cost:12.6f}")
         print(f"one round of {cfg['interval_minutes']} min: {sum(r[-1] for r in rows):.6f} {CURRENCY}")
+        if any(m["kind"] == "duration" and m.get("enabled", True) for m in cfg["metrics"]):
+            print("\nLifecycle usage since the last saved cursor (VALUE is weighted seconds):")
+            for name, _, unit, _, t, vm, value, q, cost in durations:
+                print(f"{name:14} {t:14} {vm:12} {value:10.3f} {q:12.6f} {unit:14} {cost:12.6f}")
+            if not durations:
+                print("No lifecycle usage in the preview window.")
         show_recorded_month(cfg, api, a.tenant)
         return
     names = ", ".join(m["name"] for m in cfg.get("metrics", []) if m.get("enabled", True)) or "none"
-    print(f"vdc-meter: API {cfg['api']} as {a.user}, every {cfg['interval_minutes']} min, metrics: {names}; "
-          f"database {cfg['db']}", flush=True)
+    has_durations = any(m["kind"] == "duration" and m.get("enabled", True) for m in cfg.get("metrics", []))
+    lifecycle_interval = f"; lifecycle collection every {cfg['duration_interval_seconds']} sec" if has_durations else ""
+    print(f"vdc-meter: API {cfg['api']} as {a.user}, sampled metrics every {cfg['interval_minutes']} min"
+          f"{lifecycle_interval}; metrics: {names}; database {cfg['db']}", flush=True)
+    next_sample = next_duration = time.monotonic()
     while True:
-        t0 = time.time()
+        tick = time.monotonic()
         try:
-            rows = sample_once(cfg, api)
-            print(f"{iso(utcnow())} sampled {len(rows)} value(s), {sum(r[-1] for r in rows):.6f} {CURRENCY}", flush=True)
-        except (urllib.error.URLError, OSError) as e:        # the API is down: try again next round
+            if has_durations and tick >= next_duration:
+                next_duration = tick + cfg["duration_interval_seconds"]
+                rows = collect_durations(cfg, api)
+                if rows:
+                    print(f"{iso(utcnow())} recorded {len(rows)} lifecycle charge(s), "
+                          f"{sum(r[-1] for r in rows):.6f} {CURRENCY}", flush=True)
+            if tick >= next_sample:
+                next_sample = tick + cfg["interval_minutes"] * 60
+                rows = sample_once(cfg, api)
+                print(f"{iso(utcnow())} sampled {len(rows)} value(s), {sum(r[-1] for r in rows):.6f} {CURRENCY}", flush=True)
+        except (urllib.error.URLError, OSError) as e:
             print(f"{iso(utcnow())} API not reachable: {getattr(e, 'reason', e)}", flush=True)
         if a.once:
             break
-        time.sleep(max(1, cfg["interval_minutes"] * 60 - (time.time() - t0)))
+        wake = min(next_sample, next_duration) if has_durations else next_sample
+        time.sleep(max(0, wake - time.monotonic()))
 
 
 if __name__ == "__main__":

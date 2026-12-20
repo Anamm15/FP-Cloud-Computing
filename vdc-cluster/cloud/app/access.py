@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from sqlmodel import Session, select
 
 from . import config, tunnels
-from .db import ConsoleSession, Tenant, Tunnel, Vm, now
+from .db import ConsoleSession, Tenant, Tunnel, Vm, now, utc
 from .infra import images as hub_images, labhub
 from .schemas import AccessOut, ConsoleOut, GuestAccess, KeyOut, TunnelOut
 from .services import audit, gateway_of, guest_fips, guest_ports, hub_call, refresh_edge, ssh_direct
@@ -191,10 +191,12 @@ def tunnel_out(s: Session, t: Tunnel) -> TunnelOut:
 
 def expire_tunnels(s: Session):
     """close tunnels that expired, or whose cloudflared is gone (crashed, PC rebooted)"""
+    observed = now()
     for t in s.exec(select(Tunnel).where(Tunnel.closed == False)):  # noqa: E712
-        if t.expires <= now() or not tunnels.alive(t.pid):
+        if utc(t.expires) <= observed or not tunnels.alive(t.pid):
             tunnels.stop(t.pid, t.id)
             t.closed = True
+            t.closed_at = min(utc(t.expires), observed)
             s.add(t)
     s.commit()
 
@@ -203,6 +205,7 @@ def _close_console_tunnels(s: Session, sid: str):
     for t in s.exec(select(Tunnel).where(Tunnel.console_id == sid, Tunnel.closed == False)):  # noqa: E712
         tunnels.stop(t.pid, t.id)
         t.closed = True
+        t.closed_at = min(utc(t.expires), now())
         s.add(t)
     s.commit()
 
@@ -251,6 +254,7 @@ def open_tunnel(s: Session, caller, v: Vm, protocol: str, port: int | None, hour
 def close_tunnel(s: Session, caller, tn: Tunnel):
     tunnels.stop(tn.pid, tn.id)
     tn.closed = True
+    tn.closed_at = min(utc(tn.expires), now())
     s.add(tn); s.commit()
     t = s.get(Tenant, tn.tenant_id)
     audit(s, caller, "tunnel.close", tn.vm, detail=tn.url, tenant=t.name if t else "")

@@ -1,6 +1,6 @@
 {
   "host_flavor": "lab-container",
-  "host_image": "docker-alpine-322",
+  "host_image": "dock-alpine-322",
   "host_base_image": "alpine-322",
   "max_hosts": 4,
   "reserve_mb": 256,

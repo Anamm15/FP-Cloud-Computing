@@ -6,7 +6,7 @@ uses `container-flavors.json`, `container-images.json`, and `container-host.json
 ## Run the Container API and portal
 
 The Cloud API must be running on the lab PC with the VM catalog applied. The container service
-uses a `lab-container` VM with `docker-alpine-322` for each new host. Each host needs 1536 MiB of
+uses a `lab-container` VM with `dock-alpine-322` for each new host. Each host needs 1536 MiB of
 RAM, 2 vCPUs, 15 GB of disk, and one VM slot. The service reserves 256 MiB for Alpine and
 Docker, leaving 1280 MiB for containers. That fits a `ctr-large` database and a `ctr-basic`
 container together. The service allows up to four hosts per tenant, subject to tenant quota
@@ -47,7 +47,7 @@ python3 vdc-portal/portal.py --meter-config vdc-portal/metrics.json --addon cont
 The add-on listens on loopback. Users reach it through the portal and sign in with their
 Cloud API tenant account. In **Containers → Run a container**, the image selector groups
 images by category and selects the recommended flavor. Tenants can choose another flavor.
-New hosts created from `docker-alpine-322` can start the preloaded catalog images without
+New hosts created from `dock-alpine-322` can start the preloaded catalog images without
 tenant internet access. Other images use the cache below or are pulled from their registry.
 
 ### Local cache
@@ -118,10 +118,10 @@ python3 vdc-portal/portal.py --meter-config vdc-portal/metrics.json --addon cont
 
 Run the last two commands in separate terminals or as supervised services. For an interactive
 launch, `--user meter` prompts for the password if no environment variable or password file is set.
-Use one instance of each
-meter. The VM meter and the portal meter both sample every five minutes by default. With fixed
-interval sampling, brief activity between two observations can be missed, and a repeated run can
-count the same time twice. The portal's `disk` and `internet` metrics are also enabled by default;
+Use one instance of each meter. VM compute, allocated disk, and other sampled metrics use
+five-minute rounds by default. Container vCPU-hours and tunnel-hours use lifecycle timestamps,
+collected every 15 seconds by default. The collector saves each completed time range once.
+The first start sets a baseline and preserves past charges. The portal's `disk` and `internet` metrics are also enabled by default;
 disable them in the validation config if the test invoice should include only VM, container, and tunnel charges.
 
 For the switch to IDR, the portal and meter both read `vdc-portal/state/meter-idr.db` by default
@@ -137,12 +137,18 @@ catalog each round.
 
 ### Review the invoice
 
-In `--check`, `VALUE` is the observed level, such as one open tunnel or 15 GB of allocated disk.
-`QUANTITY` prorates that level over one sampling interval and `COST` multiplies it by the rate.
+In `--check`, `VALUE` for a sampled metric is the observed level, such as 15 GB of allocated disk.
+`QUANTITY` prorates that level over a sampling interval. For lifecycle metrics, `VALUE` is the
+actual elapsed seconds since the last collection, weighted by CPU allocation for containers.
+`QUANTITY` divides those seconds by 3600. `COST` applies the metric's unit rate.
 The recorded month-to-date section shows the VM compute subtotal from the Cloud API plus the
 saved add-on subtotal from the same database used by the portal. `--report` gives the saved add-on
 breakdown for a tenant and period. Run the collector while the resources are active to capture their
 usage. An open tunnel continues to count until it is closed or expires, even if its VM is stopped.
+Run the collector continuously. Catch-up for containers depends on the Docker events and
+container state still available on the host. After a Docker daemon restart, host loss, or
+event log truncation, some past transitions may be unavailable. A tunnel process that crashes
+is billed through its observed close time, capped at its expiration.
 
 Multiply each quantity by its unit rate and add the line amounts. A running hour of `ctr-micro`
 costs Rp6.25, `ctr-basic` costs Rp12.50, `ctr-standard` costs Rp18.75, and `ctr-large` costs Rp25. The portal
