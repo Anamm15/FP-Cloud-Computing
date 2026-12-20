@@ -1,0 +1,16 @@
+{
+  "api": "http://127.0.0.1:36100",
+  "interval_minutes": 5,
+  "db": "state/saas-billing.db",
+  "metrics": [
+    { "name": "saas-customer-requests", "label": "Notes requests", "description": "authenticated Notes requests per customer",
+      "source": "command", "command": "python3 examples/paas_saas.py saas-requests",
+      "kind": "counter", "unit": "request", "price": 0.5 },
+    { "name": "saas-customer-notes", "label": "Notes stored", "description": "notes held per customer over time",
+      "source": "command", "command": "python3 examples/paas_saas.py saas-notes",
+      "kind": "gauge", "per": "month", "unit": "note-month", "price": 30 },
+    { "name": "saas-customer-storage", "label": "Notes storage", "description": "bytes of notes per customer over time",
+      "source": "command", "command": "python3 examples/paas_saas.py saas-storage",
+      "kind": "gauge", "per": "month", "unit": "byte-month", "price": 0.005 }
+  ]
+}

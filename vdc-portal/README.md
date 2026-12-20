@@ -57,7 +57,7 @@ To keep it running, start it from a systemd unit, `tmux`, or `nohup python3 port
 
 ## Uji metering PaaS dan SaaS
 
-Definisi di [metrics.json](metrics.json) memakai harga awal Rp0 untuk metrik fase 7. Ubah `price` pada konfigurasi yang dipakai provider jika tarif sudah ditetapkan.
+Definisi di [metrics.json](metrics.json) menagih PaaS ke tenant pemilik aplikasi: `paas-app-hours` Rp5 per app-hour dan `paas-requests` Rp0,001 per request. Metrik `saas-customer-*` tetap Rp0 karena pelanggan SaaS ditagih oleh pemilik aplikasi, bukan oleh provider. Tarif dan alasannya ada di [katalog layanan](../services/catalog/README.md#platform-and-application-services).
 
 | Metrik | Sumber dan satuan laporan |
 |---|---|
@@ -123,6 +123,17 @@ python3 vdc-portal/vdc_meter.py -c "$meter_cfg" --check --tenant "$tenant"
    ```
 
    Dua sampel satu menit dengan aplikasi aktif menghasilkan sekitar 0,0333 app-hour. Ulangi dengan dua replika untuk memastikan kontribusi setiap sampel tetap 1/60 app-hour. Tanpa aktivitas catatan baru, sampel berikutnya menambah nol request SaaS. Untuk penggunaan rutin, jalankan meter dengan konfigurasi provider tanpa `--once` agar interval sampling tetap konsisten.
+
+### Tagihan pelanggan SaaS
+
+[saas-billing.json](saas-billing.json) memakai tiga metrik SaaS yang sama dengan tarif pemilik VDC Notes: Rp0,5 per request, Rp30 per catatan per bulan, dan Rp0,005 per byte per bulan. Config ini memakai database sendiri (`state/saas-billing.db`) dan tidak dipakai portal. Jalankan sebagai proses meter kedua dengan `VDC_SAAS_METER_CONFIG` dan akun meter yang sama seperti di atas. Sampel pertama hanya membentuk baseline request.
+
+```bash
+python3 vdc-portal/vdc_meter.py -c vdc-portal/saas-billing.json --check --tenant "$tenant"
+python3 vdc-portal/vdc_meter.py -c vdc-portal/saas-billing.json
+python3 vdc-portal/vdc_meter.py -c vdc-portal/saas-billing.json --report --tenant "$tenant" \
+  | jq '.lines[] | {metric, resource: .vm, quantity, unit, cost}'
+```
 
 ## Service catalog
 

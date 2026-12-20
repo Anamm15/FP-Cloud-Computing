@@ -88,6 +88,58 @@ Use `--env-file path/to/env.json` for a JSON object of environment variables, in
 take a command after `--`. Add `CONTAINER_API=http://127.0.0.1:8080/addon/containers`
 to run through the portal proxy.
 
+## Platform and application services
+
+### PaaS: VDC PaaS
+
+Tenants deploy an HTTP app from a container image with the `paas` CLI and get one campus URL.
+Each app runs on the tenant's own container service, so its resources are billed as usual
+(container-host VM-hours and container vCPU-hours). The PaaS adds a platform fee on top.
+
+| Part | Size | Notes |
+| --- | --- | --- |
+| Router | `ctr-micro` (0.25 vCPU, 128 MiB) | one Nginx router per app, one campus port |
+| Replica | 0.25 vCPU, 128 MiB | 1 to 99 per app, each on a different physical host; limited in practice by the tenant's container-host quota |
+| Storage (optional) | PostgreSQL 16, 0.5 vCPU, 256 MiB | one per name, kept across deploys, scaling and app deletion |
+
+| Usage | What the meter counts | Rate | Why |
+| --- | --- | --- | --- |
+| App-hour | an app whose router and at least one replica are running, regardless of replica count | Rp5 per app-hour | close to the router's own cost (`ctr-micro`, Rp6.25/hour); covers deploy, rolling update, routing and autoscaling |
+| Request | HTTP requests received by the app's public router | Rp1 per 1,000 requests | a small usage fee so the platform cost follows traffic without dominating the bill |
+
+The rates are in [`vdc-portal/metrics.json`](../../vdc-portal/metrics.json) (`paas-app-hours`, `paas-requests`).
+
+### SaaS: VDC Notes
+
+A multi-tenant notes app deployed on the PaaS. Customers sign up in the app, and each customer
+sees only their own notes. The tenant that runs the SaaS pays the provider for the IaaS, CaaS
+and PaaS lines. The provider meter also reports usage per customer
+(`saas:<app>/customer:<id>`) at Rp0, so the SaaS owner can bill its own customers with this
+price list:
+
+| Customer usage | Meter unit | Rate |
+| --- | --- | --- |
+| Authenticated requests | request | Rp0.5 per request (Rp500 per 1,000) |
+| Notes stored | note-month | Rp30 per note per month |
+| Note storage | byte-month | Rp0.005 per byte per month (about Rp5 per KB) |
+
+The SaaS owner's tenant pays about Rp102,200 a month for one container host, the router, one
+replica, PostgreSQL and the app-hour fee. A typical customer (5,000 requests, 50 notes and
+100 KB a month) pays about Rp4,512, so the SaaS breaks even at about 23 customers.
+The rates are in [`vdc-portal/saas-billing.json`](../../vdc-portal/saas-billing.json), a separate meter
+configuration with its own database. The provider portal does not use it.
+
+### Example: one app for one hour
+
+| Line | Quantity | Cost |
+| --- | --- | ---: |
+| Container host (`lab-container`) | 1 VM-hour | Rp110.00 |
+| Router + 1 replica + PostgreSQL | 1 vCPU-hour | Rp25.00 |
+| PaaS app-hour | 1 app-hour | Rp5.00 |
+| PaaS requests | 10,000 requests | Rp10.00 |
+| **Tenant invoice** | | **Rp150.00** |
+| SaaS customers | e.g. 200 requests from one customer | Rp0 on the provider invoice; about Rp100 billed by the SaaS owner |
+
 ## Billing and metering
 
 For container-host scale-down, tenant onboarding, and spoke maintenance, see the
@@ -100,6 +152,8 @@ For container-host scale-down, tenant onboarding, and spoke maintenance, see the
 | Tunnel-hour | Each open Cloudflare tunnel observed through `GET /provider/tunnels` | Rp10 per tunnel-hour, 20% of `lab-micro`'s hourly price. This covers the VDC tunnel service. [Cloudflare Quick Tunnels](https://developers.cloudflare.com/workers/wrangler/commands/tunnel/#tunnel-quick-start) are free. |
 | GB-month | Allocated VM disk, including when the VM is stopped, prorated over 730 hours | Rp100 per GB-month. |
 | Tenant-hour | Each tenant with internet access enabled | Rp2 per tenant-hour. |
+| App-hour | A PaaS app whose router and at least one replica are running | Rp5 per app-hour. See [Platform and application services](#platform-and-application-services). |
+| PaaS request | HTTP requests received by the app's public router | Rp1 per 1,000 requests (Rp0.001 per request). |
 
 ### Run the meters
 
