@@ -12,6 +12,9 @@ Infrastructure examples that run as a normal tenant:
    request, applies on every merge, tests the website and reports drift every night.
 5. **Phase 6 PaaS** serves HTTP apps through a customer CLI, spreads replicas across spokes, and runs separate infrastructure and application pipelines.
    [Deployment and test guide](paas/README.md).
+6. **Recovery from a lost spoke:** `recovery/failover.py` rebuilds the guests of a spoke that lost
+   the hub on the spokes that are left, with `vdc.py`, CaaS and the PaaS manifest, and fences the
+   stale copies when the spoke returns. [Recovery guide](recovery/README.md).
 
 ## Before you start
 
@@ -85,6 +88,11 @@ difference:
 |---|---|---|
 | `+` create | `-` delete | `~` replace: flavor or image changed (a VM can't be changed in place) |
 | `>` start | `.` stop | `!` recreate: the VM is in error |
+
+A VM can also pin how clients reach it, so that a rebuilt VM comes back the same way:
+`ip: 10.199.20.30`, `ports: [{port: 80, campus_port: 47010}]` and `floating_ip: 10.21.0.40`.
+The plan then lists `+ port` and `+ fip` for what is missing. A VM whose node is unreachable is
+left alone; [recovery/failover.py](recovery/README.md) decides when it is lost.
 
 It remembers what this file created in `ex1-three-vms/.vdc-state.json`, like Terraform's
 state file, and deletes only those VMs. Other VMs of the tenant are listed as "not managed by

@@ -72,6 +72,8 @@ After the job reports `finished`, confirm the host has disappeared from **Contai
 
 ## 5. Unplanned loss and recovery
 
+The steps below are also automated by [`iac-lab/recovery/failover.py`](../iac-lab/recovery/README.md). It waits a grace period, records the incident, rebuilds the lost guests of the tenants listed in `recovery.yaml` on Ready spokes with their name, address, campus ports and floating IP, and fences the stale copies when the old spoke returns. Use the manual steps for tenants without a recovery policy, or when the watcher is not running.
+
 ### The original spoke can return
 
 1. On the main PC, check `sudo ./cluster.sh hubctl nodes` and `sudo ./cluster.sh hubctl vms`. A missed heartbeat can leave the spoke `NotReady` with guests still registered. Record which routers and replicas depended on it. Test affected URLs from campus.

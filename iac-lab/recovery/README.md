@@ -1,0 +1,200 @@
+# Pemulihan otomatis saat spoke kehilangan hub (`failover.py`)
+
+Panduan ini menjelaskan mekanisme pemulihan guest ketika laptop host (spoke) putus dari hub, cara menyiapkannya, cara menjalankannya, dan cara mengujinya. Semua langkah memakai Cloud API, Container API, dan alat IaC dari `iac-lab` (`vdc.py`, Ansible, `controller.py` PaaS). Kode kit (`cluster.sh`, `hubctl`, Cloud API) tidak diubah.
+
+## 1. Masalahnya
+
+Setiap guest bergantung pada hub dan pada spoke tempat disknya berada:
+
+```
+PC kampus ──▶ hub (campus port, gateway .1, DHCP, NAT, floating IP)
+                 │  Geneve per tenant
+                 ▼
+             spoke hv102 (laptop) ──▶ guest web1  (disk qcow2 ada di laptop ini)
+```
+
+Jika laptop hv102 putus dari hub, guest di dalamnya ikut mati dari sisi pengguna, walaupun laptopnya masih menyala. Penyebabnya, jaringan tenant, gateway, dan campus port guest berada di hub. Jika laptopnya mati atau dibawa pergi, guest berhenti total dan disknya ikut pergi.
+
+Kit tidak punya *shared storage*, sehingga *live migration* tidak bisa dilakukan. Pemulihan berarti **membangun ulang (rebuild)** guest di spoke lain dengan identitas yang sama, lalu memulihkan konfigurasi dan datanya. Polanya sama dengan *evacuate* di OpenStack tanpa shared storage, atau Kubernetes yang menjadwalkan ulang pod dari node yang mati. Proses ini butuh waktu. Karena itu yang dirancang adalah urutan yang aman, bukan perpindahan instan.
+
+## 2. Mekanismenya
+
+`failover.py watch` berjalan di laptop hub dan membaca daftar node dari Cloud API setiap `interval_seconds` (bawaan 15 detik).
+
+| Tahap | Yang terjadi | Alasan |
+|---|---|---|
+| **1. Deteksi** | Hub menandai spoke `NotReady` setelah 3 heartbeat hilang (±30 detik, `POLL=10`). `failover.py` mencatat waktunya di `state/nodes.json`. | Waktu tetap tersimpan walaupun `failover.py` di-restart. |
+| **2. Masa tunggu** | Selama `grace_seconds` (bawaan 300 detik) tidak ada yang diubah. Jika spoke kembali, guest aslinya hidup lagi beserta disknya. | Wi-Fi putus sebentar atau laptop reboot jauh lebih sering terjadi daripada laptop hilang. Rebuild terlalu cepat justru membuang data. |
+| **3. Pengaman** | Jika lebih dari `max_down_fraction` (bawaan 50%) spoke putus bersamaan, evakuasi ditahan. | Kondisi itu lebih mungkin masalah di hub atau underlay. Rebuild massal di sana hanya memperparah keadaan. |
+| **4. Catat insiden** | Semua guest di spoke itu dicatat di `state/incidents/<ID>/incident.json`: tenant, flavor, image, alamat IP, campus port, floating IP, dan container di container host. | Ini *desired state* saat kejadian sekaligus bukti RTO untuk laporan. |
+| **5. Rebuild** | Untuk setiap tenant, sesuai kebijakan di `recovery.yaml` (lihat tabel di bawah). | Tenant memilih apa yang boleh dibangun ulang otomatis. |
+| **6. Fencing** | Saat spoke lama tersambung lagi, salinan basi dari guest yang sudah di-rebuild dihentikan (`hubctl exec NODE virsh destroy NAMA`). Disknya tetap disimpan. | Guest lama dan guest baru punya nama dan alamat yang sama. Keduanya tidak boleh hidup bersamaan. |
+
+Kebijakan per tenant di `recovery.yaml`:
+
+| Kunci | Nilai | Yang dilakukan |
+|---|---|---|
+| `vms` | `rebuild` | Provider melepas registrasi VM yang hilang (`DELETE /provider/vms/NAMA`), lalu `failover.py` menulis manifest IaC (`state/incidents/<ID>/<tenant>.yaml`) berisi nama, flavor, image, alamat IP, campus port, dan floating IP yang sama. Manifest diterapkan dengan `vdc.py apply` memakai akun tenant. |
+| | `manifest` | Registrasi dilepas dengan cara yang sama, lalu `vdc.py apply` menerapkan `tenant.yaml` milik tenant sendiri. |
+| | `wait` (bawaan) | Tidak ada perubahan. Guest menunggu spoke kembali dan dicatat di insiden. |
+| `containers` | `rebuild` | Container dan stack di container host yang hilang dihapus dari CaaS, lalu container host itu dihapus. Container biasa dijalankan lagi sebagai tenant, dan CaaS membuat container host baru di spoke yang sehat. Container PaaS (`paas-*`) dipulihkan lewat `after:`. |
+| | `wait` (bawaan) | Container host dibiarkan. |
+| `after` | daftar perintah | Dijalankan sebagai tenant setelah rebuild, dari root repo. Contohnya Ansible untuk konfigurasi, restore backup, dan `controller.py apply -f apps.yml` untuk aplikasi PaaS. |
+
+Scheduler hub hanya menempatkan guest di node `Ready`, jadi guest baru otomatis jatuh di spoke yang sehat.
+
+### Yang kembali sama dan yang tidak
+
+| Bagian | Setelah rebuild |
+|---|---|
+| Nama VM, flavor, image | sama |
+| Alamat IP privat | sama (diminta lewat `ip:` saat create) |
+| Campus port VM | sama jika port belum dipakai orang lain. Jika sudah, diambil port bebas berikutnya dan dicatat dengan tanda `!` di insiden. |
+| Floating IP | sama (tetap dipesan tenant, ditempel lagi) |
+| Campus SSH port (`ssh -p PORT`) | bisa berubah: dipilih ulang oleh hub. Lihat `vdc.py show`. |
+| **Isi disk** | **tidak ikut**. Disk lama ada di laptop yang hilang. Data dipulihkan dari backup di `after:`. |
+| Container biasa | jalan lagi dengan spec yang sama, campus port baru |
+| Aplikasi PaaS | replika kembali lewat `controller.py apply`. Jika router ikut hilang, URL aplikasi berubah ke campus port baru. |
+| Stack (Compose) | tidak dijalankan ulang otomatis: deploy ulang |
+
+### Waktu pemulihan (RTO) dan data (RPO)
+
+- **RTO** ≈ 30 detik deteksi + `grace_seconds` + waktu rebuild. Rebuild VM Alpine biasanya 1–3 menit. Container host baru bisa lebih lama karena VM `lab-container` harus boot dan Docker siap. `incident.json` mencatat `recovery_seconds`, dihitung dari spoke putus sampai pemulihan selesai.
+- **RPO** = umur backup terakhir. Data yang ditulis setelah backup terakhir hilang bersama laptopnya, kecuali laptop kembali (lihat bagian 7).
+
+## 3. Persiapan (sekali, di laptop hub, dari root repo)
+
+1. **Siapkan environment Python iac-lab** (sama seperti contoh iac-lab yang lain):
+
+   ```bash
+   python3 -m venv iac-lab/.venv
+   iac-lab/.venv/bin/pip install -r iac-lab/requirements.txt
+   ```
+
+2. **Siapkan kapasitas cadangan.** Rebuild hanya berhasil jika spoke yang tersisa punya RAM, vCPU, dan disk cukup untuk guest dari spoke yang hilang (N+1). Cek dengan `sudo ./vdc-cluster/cluster.sh hubctl nodes`.
+
+3. **Buat file kredensial untuk setiap tenant yang ingin dipulihkan otomatis.** Simpan di luar repo dan hanya bisa dibaca pemiliknya. Pakai akun admin tenant, atau akun consumer khusus pemulihan.
+
+   ```bash
+   mkdir -p ~/.config/vdc && chmod 700 ~/.config/vdc
+   printf 'VDC_USER=%s\nVDC_PASS=%s\n' tenant-a-admin 'PASSWORD' > ~/.config/vdc/tenant-a.env
+   chmod 600 ~/.config/vdc/tenant-a.env
+   ```
+
+4. **Buat `recovery.yaml`** dari contoh, lalu sesuaikan nama tenant, path kredensial (pakai path absolut jika menjalankan dengan `sudo`), dan perintah `after:`.
+
+   ```bash
+   cp iac-lab/recovery/recovery.example.yaml iac-lab/recovery/recovery.yaml
+   ```
+
+   Isi `portal:` dengan URL portal yang menjalankan add-on containers. Tanpa Container API, `failover.py` tidak bisa membedakan container host dari VM biasa, jadi evakuasi ditunda dan dicoba lagi di putaran berikutnya.
+
+   `recovery.yaml` dan folder `state/` sudah ada di `.gitignore`, jadi tidak ikut ter-commit.
+
+5. **Siapkan backup untuk guest yang punya data.** Contohnya `deploy/backup.sh` untuk PaaS storage, atau `mysqldump` terjadwal untuk contoh ex3. Restore-nya masukkan ke `after:`.
+
+## 4. Menjalankan
+
+Semua perintah dijalankan dari root repo di laptop hub. Akun yang dipakai adalah akun **provider**:
+
+```bash
+export VDC_API=http://127.0.0.1:36100
+export VDC_USER=admin
+read -rsp 'Password provider: ' VDC_PASS; printf '\n'; export VDC_PASS
+```
+
+**Lihat keadaan dan rencana**, tanpa mengubah apa pun:
+
+```bash
+iac-lab/.venv/bin/python iac-lab/recovery/failover.py status
+```
+
+```
+NODE       STATUS    GUESTS    DOWN  PLAN
+hub        Ready     0            -
+hv101      Ready     2            -
+hv102      NotReady  3          95s  rebuild elsewhere in 205s
+           - web1           tenant-a     10.199.20.30    vms: rebuild
+           - ctr-a1         tenant-a     10.199.20.40    containers: rebuild
+           - b1             tenant-b     10.199.30.10    vms: wait
+```
+
+**Latihan tanpa efek.** Jalankan satu putaran dry run dulu:
+
+```bash
+iac-lab/.venv/bin/python iac-lab/recovery/failover.py watch --once --dry-run
+```
+
+**Jalankan pengawas** di terminal tersendiri (atau `tmux`), dan biarkan aktif selama cluster dipakai. Fencing memanggil `cluster.sh hubctl` yang butuh root, jadi jalankan dengan `sudo`:
+
+```bash
+sudo --preserve-env=VDC_API,VDC_USER,VDC_PASS \
+  iac-lab/.venv/bin/python iac-lab/recovery/failover.py watch
+```
+
+Jika dijalankan tanpa `sudo`, `failover.py` mencoba `sudo -n`. Kalau gagal, fencing dicatat `failed` dan bisa diulang dengan perintah manual di bawah.
+
+**Evakuasi manual** tanpa masa tunggu, misalnya kalau sudah pasti laptopnya tidak akan kembali:
+
+```bash
+iac-lab/.venv/bin/python iac-lab/recovery/failover.py evacuate hv102      # menampilkan daftar dan minta konfirmasi
+```
+
+**Fencing manual**, kalau spoke lama kembali saat pengawas tidak berjalan:
+
+```bash
+sudo --preserve-env=VDC_API,VDC_USER,VDC_PASS \
+  iac-lab/.venv/bin/python iac-lab/recovery/failover.py fence hv102
+```
+
+Log ada di `iac-lab/recovery/state/failover.log`. Detail setiap insiden ada di `iac-lab/recovery/state/incidents/<ID>/incident.json`.
+
+## 5. Manifest IaC: field baru di `vdc.py`
+
+Supaya VM yang di-rebuild kembali dengan cara akses yang sama, `vdc.py` sekarang menerima tiga field tambahan per VM:
+
+```yaml
+vms:
+  - name: web1
+    flavor: lab-micro
+    image: alpine-322
+    ip: 10.199.20.30                       # alamat tetap
+    ports: [{port: 80, campus_port: 47010}]  # campus port tetap (protocol: tcp bawaan)
+    floating_ip: 10.21.0.40                # floating IP yang sudah dipesan tenant
+```
+
+- `plan` menampilkan `+ port` dan `+ fip` jika campus port atau floating IP yang dideklarasikan belum ada. `apply` membuatnya setelah VM selesai dibuat.
+- VM yang node-nya `unreachable` tidak disentuh oleh `vdc.py`. Plan menampilkan `(node unreachable, left alone: ...)`. Keputusan melepas registrasi diambil `failover.py` setelah masa tunggu, bukan setiap kali `vdc.py` dijalankan.
+- File tanpa field baru tetap bekerja seperti sebelumnya.
+
+## 6. Uji (rehearsal) di cluster
+
+Lakukan di tenant uji dengan data yang boleh hilang, dan catat hasilnya di team log.
+
+1. Buat dua spoke `Ready` di dua laptop berbeda. Di tenant uji, buat `web1` lewat manifest yang memakai `ip:` dan `ports:`, lalu jalankan Ansible ex2. Cek `curl http://<ip_hub>:47010/` dari PC kampus.
+2. Isi `recovery.yaml` untuk tenant uji (`vms: rebuild`, `after:` berisi playbook ex2). Jalankan `failover.py watch` dengan `grace_seconds: 60` supaya latihannya cepat.
+3. **Putuskan laptop yang menampung `web1`**: cabut Wi-Fi atau WireGuard-nya, atau dari laptop pemiliknya `sudo ./vdc-cluster/cluster.sh stop hv102`. Catat jamnya.
+4. Amati log: `NotReady` → menunggu 60 detik → `declared lost` → `release lost registration web1` → `vdc.py apply` → `after` → `done, N s after the spoke went down`.
+5. Verifikasi: `hubctl vms` menunjukkan `web1` di spoke lain dengan alamat yang sama, dan `curl` ke campus port yang sama berhasil. Catat `recovery_seconds` dari `incident.json` sebagai RTO.
+6. **Sambungkan laptop lama lagi**, atau jalankan `sudo ./vdc-cluster/cluster.sh start hv102`. Dalam satu putaran, log harus menunjukkan `fenced stale web1 on hv102: ok`. Cek `hubctl exec hv102 virsh list --all`: `web1` lama berstatus `shut off`, dan `curl` tetap dilayani VM baru.
+7. **Ulangi dengan putus singkat** (sambungkan lagi sebelum 60 detik). Log harus berisi `Ready again after Ns` tanpa rebuild, dan `web1` asli tetap berjalan dengan datanya.
+
+Uji perangkat lunaknya tanpa cluster (API palsu):
+
+```bash
+iac-lab/.venv/bin/python -m unittest iac-lab/recovery/test_failover.py
+```
+
+## 7. Setelah insiden
+
+- **Laptop kembali dan datanya dibutuhkan.** Disk VM lama masih ada di spoke itu dalam keadaan `shut off`. Salin data yang diperlukan dari disk itu (misalnya lewat `hubctl vm console` setelah `virsh start` dengan jaringan dilepas), lalu buang salinan basinya:
+  `sudo ./vdc-cluster/cluster.sh hubctl exec hv102 virsh undefine web1 --remove-all-storage`
+- **Laptop tidak kembali.** Ikuti [runbook provider bagian 5](../../provider/runbook.md#5-unplanned-loss-and-recovery): tambah spoke pengganti, cabut peer WireGuard laptop yang hilang, lalu `hubctl node del hv102` setelah tidak ada guest yang terdaftar.
+- Tenant dengan kebijakan `wait` tetap menunggu. Pulihkan guest-nya dengan runbook, atau tambahkan tenant itu ke `recovery.yaml` lalu jalankan `failover.py evacuate hv102`.
+
+## 8. Batasan
+
+- **Data tidak ikut.** Tanpa shared storage, RPO sama dengan umur backup terakhir.
+- **Jendela tabrakan saat spoke kembali.** Spoke yang hanya putus jaringan tetap menjalankan salinan lama. Saat tersambung lagi, salinan itu bisa hidup paling lama satu `interval_seconds` sebelum di-fence, dengan nama dan IP yang sama dengan VM baru. Jika laptop sempat mati, salinan lama tidak di-autostart karena hub tidak lagi mendaftarkannya. Supaya jendela ini sekecil mungkin, pengawas harus selalu berjalan.
+- **Sumber daya yang dibuat di luar manifest** (misalnya extra IP atau port ke alamat yang bukan milik VM) tidak dibuat ulang otomatis. Masukkan ke `after:`.
+- **Pengawas berjalan di laptop hub.** Jika laptop hub yang mati, tidak ada yang bisa dipulihkan, karena hub sendiri adalah titik tunggal (*single point of failure*) di kit ini.
