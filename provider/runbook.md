@@ -90,6 +90,8 @@ Jika job gagal atau melebihi batas waktu, periksa job CaaS, job Cloud API, dan k
 
 ## 5. Gangguan tak terencana dan pemulihan
 
+[`iac-lab/recovery/failover.py`](../iac-lab/recovery/README.md) mengotomatiskan langkah pemulihan berikut. Skrip menunggu masa tenggang, mencatat insiden, lalu membuat ulang VM tamu yang hilang pada spoke berstatus `Ready` untuk tenant yang terdaftar dalam `recovery.yaml`. Nama, alamat, port kampus, dan floating IP dipertahankan. Saat spoke lama kembali, skrip mengisolasi salinan VM yang sudah digantikan. Gunakan langkah manual di bawah jika tenant belum memiliki kebijakan pemulihan atau proses pemantau sedang berhenti.
+
 ### Spoke lama masih bisa dipulihkan
 
 1. Di PC utama, periksa `sudo ./cluster.sh hubctl nodes` dan `sudo ./cluster.sh hubctl vms`. Jika sinyal heartbeat terlewat, spoke bisa berstatus `NotReady` sementara VM tamunya tetap terdaftar. Catat router dan replika yang bergantung pada spoke tersebut. Uji URL terdampak dari jaringan kampus.
