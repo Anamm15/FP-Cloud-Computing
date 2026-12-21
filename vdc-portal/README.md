@@ -71,9 +71,9 @@ Counter pertama untuk setiap resource membentuk baseline. Setelah itu meter meny
 
 ### Siapkan sumber metrik
 
-1. Jalankan CaaS dan PaaS versi terbaru. Deploy atau deploy ulang [VDC Notes](../application/README.md#6-tutorial-deploy-ke-cloud-sendiri-vdc-paas) dari image terbaru agar router mendapat konfigurasi penghitung dan endpoint SaaS mengembalikan ID pelanggan. Pastikan aplikasi dapat diakses dari host meter.
+1. Jalankan CaaS dan PaaS versi terbaru. Deploy atau deploy ulang [VDC Notes](https://github.com/Anamm15/vdc-notes#6-deploy-dari-tenant-kosong-fase-7-poin-1) dari image terbaru agar router mendapat konfigurasi penghitung dan endpoint SaaS mengembalikan ID pelanggan. Pastikan aplikasi dapat diakses dari host meter.
 2. Dari root repo di host provider, siapkan akun Cloud API provider untuk meter. Set `VDC_CONTAINERS` jika add-on CaaS memakai alamat selain `http://127.0.0.1:8091`. URL Cloud API diambil dari konfigurasi meter.
-3. Simpan konfigurasi sumber SaaS sebagai JSON pada host meter. URL adalah URL publik aplikasi tanpa path. Gunakan file secret `METRICS_TOKEN` yang sama dengan aplikasi, misalnya `application/deploy/.secrets/metrics-token` jika skrip deploy dijalankan pada host tersebut. Path relatif `token_file` dihitung dari direktori file konfigurasi ini. Tambahkan satu entri untuk tiap aplikasi SaaS yang akan dimeter.
+3. Simpan konfigurasi sumber SaaS sebagai JSON pada host meter. URL adalah URL publik aplikasi tanpa path. Gunakan file secret `METRICS_TOKEN` yang sama dengan aplikasi, misalnya `application/deploy/.secrets/metrics-token` di checkout repo `vdc-notes` jika `deploy/deploy.sh` dijalankan pada host tersebut, atau nilai secret `METRICS_TOKEN` di GitHub Environment jika aplikasi dirilis lewat pipeline. Path relatif `token_file` dihitung dari direktori file konfigurasi ini. Tambahkan satu entri untuk tiap aplikasi SaaS yang akan dimeter.
 
 ```json
 [
