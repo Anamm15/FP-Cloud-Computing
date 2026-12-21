@@ -18,7 +18,7 @@ import requests
 
 from autoscaler import DEFAULT_CONFIG, Policy
 from controller import Api, Error, OPERATIONS, SessionExpired, arguments, router_name
-from managed_autoscale import Busy, ManagedAutoscaling
+from managed_autoscale import Busy, ManagedAutoscaling, create_worker_key
 
 HERE = Path(__file__).resolve().parent
 PREFIX = "/addon/paas"
@@ -26,6 +26,7 @@ MAX_JOBS = 128
 JOB_RETENTION = 3600
 AUTOSCALE = f"{PREFIX}/autoscale/"
 AUTOSCALE_STATE = HERE / ".autoscale-state.json"
+AUTOSCALE_KEY_FILE = HERE / ".autoscale-worker.key"
 
 
 class Server(ThreadingHTTPServer):
@@ -67,7 +68,7 @@ class Server(ThreadingHTTPServer):
             with self.lock:
                 self.mutating.remove(tenant)
 
-    def run_command(self, job, argv, token, tenant_admin=False):
+    def run_command(self, job, argv, token):
         result = {"error": "The provider could not run the Ansible playbook"}
         try:
             with tempfile.TemporaryDirectory(prefix="vdc-paas-") as temp:
@@ -94,11 +95,8 @@ class Server(ThreadingHTTPServer):
                         elif argv[0] == "deploy":
                             app = arguments(argv).app
                             try:
-                                if self.autoscaling.enable_on_deploy(tenant, app):
-                                    self.autoscaling.ensure_account(tenant, token, tenant_admin)
-                            except Error as exc:
-                                result["warning"] = f"Autoscaling for {app}: {exc}"
-                            except (OSError, requests.RequestException):
+                                self.autoscaling.enable_on_deploy(tenant, app)
+                            except OSError:
                                 result["warning"] = f"Autoscaling for {app} could not be initialized; retry deploy"
                 elif status.returncode:
                     print(f"PaaS job {job['id']} exited with status {status.returncode}", file=sys.stderr)
@@ -205,8 +203,7 @@ class Handler(BaseHTTPRequestHandler):
                 key = uuid.uuid4().hex
                 job = {"id": key, "owner": owner, "state": "pending"}
                 self.server.jobs[key] = job
-                self.server.workers.submit(self.server.run_command, job, argv, token,
-                                           person.get("tenant_admin") is True)
+                self.server.workers.submit(self.server.run_command, job, argv, token)
                 status, value = 202, {"id": key}
         self.reply(status, value)
 
@@ -249,7 +246,6 @@ class Handler(BaseHTTPRequestHandler):
                         if response.status_code == 404:
                             return self.reply(404, {"error": "Deploy the application before enabling autoscaling"})
                         response.raise_for_status()
-                    managed.ensure_account(tenant, token, person.get("tenant_admin") is True)
                 managed.update(tenant, app, enable)
         except Busy as exc:
             return self.reply(409, {"error": str(exc)})
@@ -276,6 +272,8 @@ def main():
                         help="path for persisted autoscaling policies")
     parser.add_argument("--autoscale-config", type=Path, default=DEFAULT_CONFIG,
                         help="JSON with the autoscaling policy used for all apps")
+    parser.add_argument("--autoscale-key-file", type=Path, default=os.environ.get("VDC_PAAS_AUTOSCALE_KEY_FILE"),
+                        help="provider worker key shared with the Cloud API")
     args = parser.parse_args()
     for name in ("api", "caas", "public_url"):
         value = getattr(args, name).rstrip("/")
@@ -285,6 +283,9 @@ def main():
         setattr(args, name, value)
     if not Path(sys.executable).with_name("ansible-playbook").is_file():
         parser.error("Install the PaaS requirements in the server's Python environment")
+    if args.autoscale_key_file is None:
+        args.autoscale_key_file = AUTOSCALE_KEY_FILE
+        create_worker_key(args.autoscale_key_file)
     with Server(("127.0.0.1", args.port), args) as server:
         server.serve_forever()
 

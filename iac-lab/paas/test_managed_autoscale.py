@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from urllib.parse import parse_qs
 from urllib.request import urlopen
 
 from controller import Paas, arguments, execute
+from managed_autoscale import KEY_HEADER, create_worker_key
 from server import Server
 from test_paas import FakeCaas
 
@@ -45,27 +47,32 @@ class StandIn(BaseHTTPRequestHandler):
                 self.server.logins.append(user)
                 return self.reply(200, {"access_token": user})
             return self.reply(401, {})
+        delegated = re.fullmatch(r"/auth/paas-autoscale/([^/]+)/token", self.path)
+        if delegated:
+            tenant = delegated[1]
+            if self.headers.get(KEY_HEADER) != self.server.worker_key:
+                return self.reply(401, {})
+            if tenant not in self.server.apis:
+                return self.reply(404, {})
+            self.server.delegations.append(tenant)
+            return self.reply(200, {"access_token": f"paas-autoscale:{tenant}"})
         if self.path == "/":
             self.server.apis["tenant-a"].request_count += 1
             return self.reply(200, {"ok": True})
         user = self.headers.get("Authorization", "").removeprefix("Bearer ")
-        if user not in self.server.users:
+        if user.startswith("paas-autoscale:") and user.split(":", 1)[1] in self.server.delegations:
+            account = {"tenant": user.split(":", 1)[1], "admin": False}
+        else:
+            account = self.server.users.get(user)
+        if not account:
             return self.reply(401, {})
-        account = self.server.users[user]
         tenant = account["tenant"]
         if self.path == "/auth/me":
             return self.reply(200, {"role": "consumer", "username": user, "tenant": tenant,
                                     "tenant_admin": account["admin"]})
         if self.path == "/tenant/users":
-            if not account["admin"]:
-                return self.reply(403, {})
-            credentials = json.loads(body)
-            username = credentials["username"]
-            if username in self.server.users:
-                return self.reply(409, {})
-            self.server.users[username] = {"tenant": tenant, "admin": False, "password": credentials["password"]}
-            # Model Cloud writing the new user but losing the success response.
-            return self.reply(503, {})
+            self.server.member_creates += 1
+            return self.reply(403, {})
         path = self.path.removeprefix("/addon/containers")
         api = self.server.apis[tenant]
         if self.command == "GET":
@@ -96,14 +103,19 @@ def stop(server, thread):
 
 
 class ManagedAutoscaleTest(unittest.TestCase):
-    def test_client_policy_survives_restart_and_scales_without_client_token(self):
+    def test_customer_deploy_autoscales_without_tenant_admin_or_client_token(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cloud = ThreadingHTTPServer(("127.0.0.1", 0), StandIn)
             cloud.logins = []
-            cloud.users = {"customer": {"tenant": "tenant-a", "admin": True, "password": "test-pass"},
-                           "member": {"tenant": "tenant-a", "admin": False, "password": "test-pass"},
+            cloud.users = {"member": {"tenant": "tenant-a", "admin": False, "password": "test-pass"},
                            "other": {"tenant": "tenant-b", "admin": False, "password": "test-pass"}}
+            cloud.delegations = []
+            cloud.member_creates = 0
+            key_file = root / "worker.key"
+            create_worker_key(key_file)
+            self.assertEqual(key_file.stat().st_mode & 0o777, 0o600)
+            cloud.worker_key = key_file.read_text().strip()
             cloud.apis = {"tenant-a": FakeCaas(), "tenant-b": FakeCaas()}
             thread, origin = start(cloud)
             self.addCleanup(stop, cloud, thread)
@@ -113,16 +125,14 @@ class ManagedAutoscaleTest(unittest.TestCase):
                       "down_windows": 1, "up_rps": 4, "down_rps": 1, "cooldown": 0}
             config.write_text(json.dumps(policy))
             settings = SimpleNamespace(api=origin, caas=origin, public_url=origin,
-                                       autoscale_state=state, autoscale_config=config)
+                                       autoscale_state=state, autoscale_config=config, autoscale_key_file=key_file)
             env = {**os.environ, "XDG_CONFIG_HOME": str(root / "customer")}
             other_env = {**os.environ, "XDG_CONFIG_HOME": str(root / "other")}
 
-            def cli(*args, input=None, profile=env, warning=None):
+            def cli(*args, input=None, profile=env):
                 proc = subprocess.run([sys.executable, str(CLI), *args], env=profile, input=input,
                                       text=True, capture_output=True, timeout=10)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                if warning:
-                    self.assertIn(warning, proc.stderr)
                 return json.loads(proc.stdout) if proc.stdout else None
 
             def run_playbook(argv, *, env, **kwargs):
@@ -154,19 +164,12 @@ class ManagedAutoscaleTest(unittest.TestCase):
 
             with serve() as first_url:
                 cli("login", first_url, "member", "--password-stdin", input="test-pass\n")
-                cli("deploy", "demo", "nginx:alpine", warning="A tenant admin must deploy")
-                self.assertFalse(state.with_suffix(".accounts.json").exists())
-                cli("login", first_url, "customer", "--password-stdin", input="test-pass\n")
-                cli("deploy", "demo", "nginx:alpine", warning="Cloud API could not create")
-                stored_account = json.loads(state.with_suffix(".accounts.json").read_text())["tenant-a"]
-                self.assertFalse(stored_account["ready"])
-                self.assertEqual(state.with_suffix(".accounts.json").stat().st_mode & 0o777, 0o600)
                 cli("deploy", "demo", "nginx:alpine")
                 result = cli("autoscale", "status", "demo")
                 self.assertTrue(result["enabled"])
                 self.assertEqual(result["policy"], policy)
-                self.assertTrue(json.loads(state.with_suffix(".accounts.json").read_text())["tenant-a"]["ready"])
-                self.assertNotIn(stored_account["password"], state.read_text())
+                self.assertFalse(state.with_suffix(".accounts.json").exists())
+                self.assertNotIn(cloud.worker_key, state.read_text())
                 cli("logout")
 
             # Migrate a legacy per-app override and use the new provider policy on restart.
@@ -185,8 +188,9 @@ class ManagedAutoscaleTest(unittest.TestCase):
                         pass
                     time.sleep(0.05)
                 self.assertEqual(len(cloud.apis["tenant-a"].hosts), 2)
-                self.assertIn(stored_account["username"], cloud.logins)
-                cli("login", second_url, "customer", "--password-stdin", input="test-pass\n")
+                self.assertIn("tenant-a", cloud.delegations)
+                self.assertNotIn("tenant-b", cloud.delegations)
+                cli("login", second_url, "member", "--password-stdin", input="test-pass\n")
                 self.assertEqual(cli("autoscale", "status", "demo")["policy"], policy)
                 until = time.monotonic() + 8
                 events = cli("autoscale", "events", "demo")
@@ -202,8 +206,9 @@ class ManagedAutoscaleTest(unittest.TestCase):
                 self.assertEqual(json.loads(state.read_text()), {"tenant-a": {"demo": False}})
 
             with serve() as third_url:
-                cli("login", third_url, "customer", "--password-stdin", input="test-pass\n")
+                cli("login", third_url, "member", "--password-stdin", input="test-pass\n")
                 self.assertFalse(cli("autoscale", "status", "demo")["enabled"])
                 self.assertTrue(cli("autoscale", "enable", "demo")["enabled"])
                 cli("delete", "demo")
                 self.assertEqual(json.loads(state.read_text()), {})
+                self.assertEqual(cloud.member_creates, 0)

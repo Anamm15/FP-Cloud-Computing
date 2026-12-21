@@ -42,8 +42,8 @@ key exists.
 | `--reserve-mb` | `256` | memory of each host kept for the host itself |
 | `--host-ports` | `20000-20999` | ports on a host for the containers' published ports |
 | `--state` | `./state` | database, SSH key, known hosts |
-| `--idle-seconds` | `900` | minimum idle time for automatic host scale-down, or `0` to disable |
-| `--scale-down-interval` | `60` | seconds between idle host scans |
+| `--idle-seconds` | `30` | minimum idle time for automatic host scale-down, or `0` to disable |
+| `--scale-down-interval` | `30` | seconds between idle host scans |
 
 The same settings can come from the environment: `VDC_CONTAINERS_PORT`, `_IMAGE`, `_FLAVOR`,
 `_MAX_HOSTS`, `_RESERVE_MB`, `_HOST_PORTS`, `_STATE`. To keep it running, start it from a systemd
@@ -163,11 +163,22 @@ To remove a host, first delete or move its containers and stacks, then
 refuses while anything runs on it. A host that ended in `error` (its setup failed) can be
 deleted the same way.
 
-Set `VDC_CONTAINERS_PROVIDER_USER` and `VDC_CONTAINERS_PROVIDER_PASSWORD` when starting the add-on
-to enable automatic scale-down across tenants. The add-on reclaims ready hosts that stay empty
-for 15 minutes by default, including hosts added ahead of time. The `verify_empty=true` endpoint
-offers the same Docker and verified VM deletion checks for on-demand use. The settings also accept
-`VDC_CONTAINERS_IDLE_SECONDS` and `VDC_CONTAINERS_SCALE_DOWN_INTERVAL`. [Provider runbook](../provider/runbook.md#3-scale-down-an-empty-container-host)
+Automatic scale-down is enabled by default when the add-on starts. It reclaims ready
+hosts that stay empty for 30 seconds, checked every 30 seconds (the grace starts at
+the first scan that sees the host empty). No provider username or password is required.
+CaaS generates a private service key in its state directory and uses the Cloud API's
+internal, verified scale-down endpoint. The endpoint checks the reserved empty CaaS
+host against Cloud API inventory; the worker cannot access regular provider routes.
+
+Run the current Cloud API and add-on from the same provider PC and repository.
+Restart the Cloud API after updating code. If CaaS uses a custom state directory,
+configure `VDC_CONTAINERS_STATE` on both Cloud API and add-on; optionally set
+`VDC_CAAS_SCALE_DOWN_KEY_FILE` on both to share a different private key location.
+Use a loopback or HTTPS Cloud API URL. The `verify_empty=true` endpoint remains
+available for authenticated on-demand operations.
+Override the defaults with `--idle-seconds` and `--scale-down-interval`, or
+`VDC_CONTAINERS_IDLE_SECONDS` and `VDC_CONTAINERS_SCALE_DOWN_INTERVAL`.
+[Provider runbook](../provider/runbook.md#3-scale-down-an-empty-container-host)
 
 | To change | How |
 |---|---|

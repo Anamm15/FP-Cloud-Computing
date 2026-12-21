@@ -367,6 +367,12 @@ The main PC has a route to every tenant subnet via the hub, so `ping 10.199.20.1
 `ssh cirros@10.199.20.10` works there directly. The routes follow `hubctl tenant add` and
 `tenant del`, and `cluster.sh edge up` rebuilds them.
 
+A self-hosted CI runner on the main PC can also use the published campus URL of an
+application. `edge up` and `edge sync` install the same port DNAT for locally generated
+traffic to the PC's own campus address (`nat OUTPUT`), subject to `EDGE_ALLOW`, as for
+incoming campus traffic (`nat PREROUTING`). After updating the kit, run `sudo ./cluster.sh
+edge sync` to apply the rules without rebuilding a VM or container.
+
 ### From the internet: Cloudflare tunnels
 
 The cloud API can publish a guest's port on the internet through a Cloudflare quick tunnel. It

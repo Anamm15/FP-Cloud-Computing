@@ -124,6 +124,7 @@ class Kit:
     def reset(self):
         self.vms, self.keys, self.ports, self.ips, self.fips, self.jobs, self.calls = {}, {}, {}, {}, {}, {}, []
         self.job_results = {}
+        self.scale_down_jobs = set()
         self.fail_host_delete = False
         self.verified_delete_available = True
         self.spokes = ["hv101", "hv201"]
@@ -146,11 +147,32 @@ class KitHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def route(self):
-        if self.path == "/auth/token" and self.command == "POST":
-            form = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
-            if form == {"username": ["admin"], "password": ["scale-down-pass"]}:
-                return self.ans(200, {"role": "provider", "access_token": "tok-p"})
-            return self.ans(401, {"detail": "wrong username or password"})
+        if self.path.startswith(vc.SCALE_DOWN_API + "/"):
+            if self.headers.get(vc.SCALE_DOWN_HEADER) != vc.read_scale_down_key():
+                return self.ans(401, {"detail": "worker authentication required"})
+            n = int(self.headers.get("Content-Length") or 0)
+            b = json.loads(self.rfile.read(n)) if n else {}
+            p, m = self.path, self.command
+            KIT.calls.append((vc.SCALE_DOWN_ACTOR, m, p, b))
+            if p == vc.SCALE_DOWN_API + "/health":
+                return self.ans(200, {"status": "ok"})
+            if m == "GET" and p.startswith(vc.SCALE_DOWN_API + "/jobs/"):
+                jid = p.split("/")[-1]
+                return self.ans(200, dict(state=KIT.jobs[jid])) if jid in KIT.scale_down_jobs else self.ans(404)
+            if m == "POST" and p.endswith("/scale-down"):
+                name = p.split("/")[-2]
+                vm = KIT.vms.get(name)
+                if not vm or vm["status"] != "active" or any(vm[k] != b.get(k) for k in ("tenant", "ip", "flavor")):
+                    return self.ans(409, {"detail": "Cloud API VM does not match the ready CaaS host"})
+                if not KIT.verified_delete_available:
+                    return self.ans(404, {"detail": "Not Found"})
+                jid = f"vm-delete-{len(KIT.jobs)}"
+                KIT.jobs[jid] = "failed" if KIT.fail_host_delete else "finished"
+                KIT.scale_down_jobs.add(jid)
+                if not KIT.fail_host_delete:
+                    del KIT.vms[name]
+                return self.ans(202, {"job": jid})
+            return self.ans(404)
         me = KIT.users.get(self.headers.get("Authorization", "")[7:])
         if not me:
             return self.ans(401, {"detail": "Not authenticated"})
@@ -259,6 +281,7 @@ class ContainerService(unittest.TestCase):
         vc.Conf.api, vc.Conf.state, vc.Conf.max_hosts = api, os.path.join(TMP, "state"), 2
         vc.Conf.ssh = [sys.executable, ssh]
         vc.ensure_key()
+        vc.ensure_scale_down_key()
         vc.db()
         srv = ThreadingHTTPServer(("127.0.0.1", 0), vc.Handler)
         srv.quiet = True
@@ -605,7 +628,7 @@ class ContainerService(unittest.TestCase):
         self.assertEqual(self.call("POST", "/kept-service/stop")[0], 200)
 
         def scan():
-            vc.scale_down_once("admin", "scale-down-pass")
+            vc.scale_down_once()
 
         def age():
             vc.x("UPDATE hosts SET empty_since=? WHERE name=?", (time.time() - vc.Conf.idle_seconds - 1, name))
@@ -654,8 +677,12 @@ class ContainerService(unittest.TestCase):
         self.assertIsNone(vc.one_host(name))
         self.assertNotIn(name, KIT.vms)
         self.assertIn(occupied["name"], KIT.vms)
-        self.assertTrue(any(method == "DELETE" and path == f"/provider/vms/{name}/verified"
-                            for _, method, path, _ in KIT.calls))
+        self.assertTrue(any(actor == vc.SCALE_DOWN_ACTOR and method == "POST"
+                            and path == f"{vc.SCALE_DOWN_API}/hosts/{name}/scale-down"
+                            for actor, method, path, _ in KIT.calls))
+        self.assertFalse(any(actor == vc.SCALE_DOWN_ACTOR and path.startswith("/provider/")
+                             for actor, _, path, _ in KIT.calls))
+
 
 
 class LifecycleUsageTest(unittest.TestCase):

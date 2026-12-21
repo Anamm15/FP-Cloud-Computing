@@ -19,6 +19,16 @@ if not JWT_SECRET:
         _secret_file.chmod(0o600)
     JWT_SECRET = _secret_file.read_text().strip()
 TOKEN_MINUTES = int(os.environ.get("VDC_TOKEN_MINUTES", "480"))
+PAAS_AUTOSCALE_KEY_FILE = Path(os.environ.get(
+    "VDC_PAAS_AUTOSCALE_KEY_FILE", KIT.parent / "iac-lab" / "paas" / ".autoscale-worker.key",
+))
+
+# CaaS is a local add-on on the same hub. Its automatic scale-down worker owns
+# a private service key, not a human provider account.
+CAAS_STATE = Path(os.environ.get("VDC_CONTAINERS_STATE", KIT.parent / "vdc-containers" / "state"))
+CAAS_SCALE_DOWN_KEY_FILE = Path(os.environ.get(
+    "VDC_CAAS_SCALE_DOWN_KEY_FILE", CAAS_STATE / ".scale-down-worker.key",
+))
 
 # job queue: "redis" (RQ, the default; cluster.sh runs a private Redis on a socket in state/cloud/)
 # or "sqlite" (the Job table itself, no Redis). Either way the Job table keeps each job's state.

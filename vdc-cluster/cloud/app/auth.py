@@ -49,6 +49,14 @@ def make_recovery_token(tenant: Tenant) -> str:
     return jwt.encode(claims, config.JWT_SECRET, algorithm="HS256")
 
 
+def make_tenant_service_token(tenant: Tenant, service: str) -> str:
+    claims = dict(sub=f"{service}:{tenant.name}", role="consumer", tenant=tenant.name,
+                  service_tenant_id=tenant.id, tenant_service=service,
+                  tenant_created=utc(tenant.created).isoformat(),
+                  exp=now() + timedelta(hours=1))
+    return jwt.encode(claims, config.JWT_SECRET, algorithm="HS256")
+
+
 class Caller:
     """the authenticated caller, as the routes see it"""
     def __init__(self, user: User, tenant: Tenant | None):
@@ -67,11 +75,15 @@ def current_caller(token: str = Depends(oauth2), s: Session = Depends(get_sessio
         claims = jwt.decode(token, config.JWT_SECRET, algorithms=["HS256"])
     except jwt.PyJWTError:
         raise bad
-    if "recovery_tenant_id" in claims:
-        tenant = s.get(Tenant, claims["recovery_tenant_id"])
-        if tenant is None or utc(tenant.created).isoformat() != claims.get("tenant_created"):
+    if "recovery_tenant_id" in claims or "service_tenant_id" in claims:
+        tenant_id = claims.get("service_tenant_id", claims.get("recovery_tenant_id"))
+        service = claims.get("tenant_service", "recovery")
+        tenant = s.get(Tenant, tenant_id)
+        if (service not in ("recovery", "paas-autoscale") or tenant is None
+                or claims.get("sub") != f"{service}:{tenant.name}" or claims.get("role") != "consumer"
+                or utc(tenant.created).isoformat() != claims.get("tenant_created")):
             raise bad
-        user = User(username=f"recovery:{tenant.name}", role="consumer",
+        user = User(username=f"{service}:{tenant.name}", role="consumer",
                     tenant_id=tenant.id, created=tenant.created, password_hash="")
         return Caller(user, tenant)
     user = s.exec(select(User).where(User.username == claims.get("sub"))).first()

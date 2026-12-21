@@ -4,7 +4,7 @@ import json
 
 from sqlmodel import Session, create_engine, select
 
-from app import db, metering
+from app import config, db, metering
 from tests.conftest import login, run_jobs
 
 H = {}
@@ -85,6 +85,34 @@ def test_recovery_sessions_are_available_on_onboarding_and_scoped_to_the_tenant(
     assert client.get("/auth/me", headers=recovery).status_code == 401
     assert client.delete("/provider/tenants/recovery-demo", headers=provider).status_code == 204
     assert client.get("/tenant/me").status_code == 401
+
+
+def test_paas_worker_token_is_scoped_without_creating_a_tenant_user(client, tmp_path, monkeypatch):
+    worker_key = "paas-test-worker-key-" + "x" * 32
+    path = tmp_path / "worker.key"
+    path.write_text(worker_key)
+    path.chmod(0o600)
+    monkeypatch.setattr(config, "PAAS_AUTOSCALE_KEY_FILE", path)
+    issuer = "/auth/paas-autoscale/tenant-a/token"
+    initial_users = client.get("/tenant/users", headers=H["alice"]).json()
+    assert client.post(issuer, headers=H["alice"]).status_code == 401
+    key_header = {"X-VDC-PaaS-Worker-Key": worker_key}
+    assert client.post("/auth/paas-autoscale/nonexistent/token", headers=key_header).status_code == 404
+    response = client.post(issuer, headers=key_header)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    worker = {"Authorization": "Bearer " + response.json()["access_token"]}
+    identity = client.get("/auth/me", headers=worker).json()
+    assert (identity["username"], identity["tenant"], identity["role"], identity["tenant_admin"]) == (
+        "paas-autoscale:tenant-a", "tenant-a", "consumer", False,
+    )
+    assert client.get("/tenant/me", headers=worker).json()["name"] == "tenant-a"
+    assert client.get("/provider/tenants", headers=worker).status_code == 403
+    assert client.post("/tenant/users", headers=worker, json=dict(
+        username="new-worker", password="pass-not-used")).status_code == 403
+    assert client.get("/tenant/users", headers=H["alice"]).json() == initial_users
+    path.chmod(0o644)
+    assert client.post(issuer, headers=key_header).status_code == 503
 
 
 def test_alice_creates_a_vm_async(client, hub):
@@ -282,6 +310,74 @@ def test_verified_delete_requires_confirmation_before_removing_vm(client, hub, m
     assert client.get(f"/tenant/vms/{name}", headers=H["bob"]).status_code == 404
     assert name not in hub.vms
     assert client.get("/tenant/me", headers=H["bob"]).json()["usage"]["vms"] == 1
+
+
+
+def test_caas_scale_down_worker_is_scoped_to_reserved_empty_hosts(client, hub, tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    tenant = "worker-demo"
+    name = ("ctr-" + tenant)[:12].rstrip("-") + "-1"
+    assert client.post("/provider/tenants", headers=H["admin"], json=dict(
+        name=tenant, admin_username="worker-demo-user", admin_password="worker-demo-pass"
+    )).status_code == 201
+    consumer = login(client, "worker-demo-user", "worker-demo-pass")
+    assert client.post("/tenant/vms", headers=consumer,
+                       json=dict(name=name, flavor="tiny")).status_code == 202
+    run_jobs()
+    vm = client.get(f"/tenant/vms/{name}", headers=consumer).json()
+    body = dict(tenant=tenant, ip=vm["ip"], flavor=vm["flavor"])
+    key = "ab" * 32
+    key_path = tmp_path / ".scale-down-worker.key"
+    key_path.write_text(key)
+    key_path.chmod(0o600)
+    monkeypatch.setattr(config, "CAAS_STATE", tmp_path)
+    monkeypatch.setattr(config, "CAAS_SCALE_DOWN_KEY_FILE", key_path)
+    db_path = tmp_path / "containers.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript("""
+            CREATE TABLE hosts (name TEXT PRIMARY KEY, tenant TEXT, ip TEXT, flavor TEXT, status TEXT);
+            CREATE TABLE containers (host TEXT, tenant TEXT, status TEXT);
+            CREATE TABLE stacks (host TEXT, tenant TEXT, status TEXT);
+        """)
+        conn.execute("INSERT INTO hosts VALUES (?,?,?,?,?)",
+                     (name, tenant, vm["ip"], vm["flavor"], "ready"))
+        conn.commit()
+        header = {"X-VDC-CaaS-Worker-Key": key}
+        path = f"/internal/caas/hosts/{name}/scale-down"
+        assert client.post(path, json=body).status_code == 401
+        assert client.post(path, json=body, headers=H["admin"]).status_code == 401
+        assert client.post(path, json=body, headers={"X-VDC-CaaS-Worker-Key": "wrong"}).status_code == 401
+        assert client.get("/internal/caas/health", headers=header).status_code == 200
+        assert client.get("/provider/tenants", headers=header).status_code == 401
+        assert client.delete(f"/provider/vms/{name}/verified", headers=header).status_code == 401
+        # A ready host must not be deleted until the CaaS scanner reserves it.
+        assert client.post(path, json=body, headers=header).status_code == 409
+        conn.execute("UPDATE hosts SET status='deleting'")
+        conn.execute("INSERT INTO containers VALUES (?,?,?)", (name, tenant, "stopped"))
+        conn.commit()
+        assert client.post(path, json=body, headers=header).status_code == 409
+        conn.execute("DELETE FROM containers")
+        conn.execute("INSERT INTO stacks VALUES (?,?,?)", (name, tenant, "running"))
+        conn.commit()
+        assert client.post(path, json=body, headers=header).status_code == 409
+        conn.execute("DELETE FROM stacks")
+        conn.commit()
+        assert client.post(path, json=dict(body, ip="10.0.0.99"), headers=header).status_code == 409
+        assert name in hub.vms
+        key_path.chmod(0o644)
+        assert client.post(path, json=body, headers=header).status_code == 503
+        key_path.chmod(0o600)
+        accepted = client.post(path, json=body, headers=header)
+        assert accepted.status_code == 202, accepted.text
+        assert accepted.json()["status_url"].startswith("/internal/caas/jobs/")
+        run_jobs()
+        assert client.get(accepted.json()["status_url"], headers=header).json()["state"] == "finished"
+        assert client.get(accepted.json()["status_url"]).status_code == 401
+        assert f"hubctl vm del-verified {name}" in hub.calls
+        assert name not in hub.vms
+    assert client.delete(f"/provider/tenants/{tenant}", headers=H["admin"]).status_code == 204
 
 
 def test_tenant_made_with_hubctl_is_invisible_until_imported(client, hub):

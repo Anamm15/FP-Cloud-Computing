@@ -50,8 +50,11 @@ images by category and selects the recommended flavor. Tenants can choose anothe
 New hosts created from `dock-alpine-322` can start the preloaded catalog images without
 tenant internet access. Other images use the cache below or are pulled from their registry.
 
-To enable automatic scale-down when the add-on starts, pass the provider account through
-`VDC_CONTAINERS_PROVIDER_USER` and `VDC_CONTAINERS_PROVIDER_PASSWORD`. [Provider runbook](../../provider/runbook.md#3-scale-down-an-empty-container-host)
+Automatic scale-down starts by default (30 seconds idle, checks every 30 seconds).
+No provider username/password is needed; the add-on creates a private local worker
+identity and uses the Cloud API's scoped verified scale-down endpoint. Restart the
+Cloud API after updating to this version. Use `--idle-seconds 0` to disable the
+worker. [Provider runbook](../../provider/runbook.md#3-scale-down-an-empty-container-host)
 
 ### Local cache
 

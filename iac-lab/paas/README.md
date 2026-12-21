@@ -52,7 +52,7 @@ Port PostgreSQL tersedia melalui alamat internal tenant. Rollout, scale, atau pe
 
 ## Autoscaling berbasis RPS
 
-Autoscaling aktif secara bawaan setelah `paas deploy` berhasil. Jika tenant belum punya akun worker, deploy pertama oleh admin tenant akan membuatnya. Deploy dari akun anggota tetap berhasil dan memberi pesan jika worker masih perlu disiapkan. Worker berjalan di layanan PaaS dan tetap aktif setelah pelanggan logout. Aplikasi yang sebelumnya belum ikut autoscaling akan didaftarkan pada deploy berikutnya.
+Autoscaling aktif secara bawaan setelah `paas deploy` berhasil, termasuk jika deploy pertama dilakukan akun customer biasa. Worker PaaS memperoleh token Cloud berumur pendek yang hanya berlaku untuk tenant aplikasi. Tenant tidak perlu membuat akun worker atau mengaktifkan autoscaling lebih dulu. Worker tetap berjalan setelah pelanggan logout. Aplikasi lama yang belum terdaftar akan masuk pada deploy berikutnya.
 
 ### Konfigurasi provider
 
@@ -68,9 +68,11 @@ Autoscaling aktif secara bawaan setelah `paas deploy` berhasil. Jika tenant belu
 
 Scale-up memakai penempatan PaaS lintas host fisik. Scale-down menunggu router menyelesaikan koneksi lama sebelum menghapus replika. Jika scale-down otomatis CaaS aktif, add-on mengambil alih penghapusan host kosong setelah masa idle. Jika fitur itu nonaktif, autoscaler PaaS tetap memakai operasi `verify_empty=true` pada host yang ditinggalkan. [Runbook scale-down](../../provider/runbook.md#3-scale-down-an-empty-container-host)
 
-### Penyimpanan akun worker
+### Autentikasi worker di sisi provider
 
-PaaS menyimpan status aktif/nonaktif setiap aplikasi pada `.autoscale-state.json` dan kredensial worker yang dibuat otomatis pada `.autoscale-state.accounts.json` dengan mode `0600`. Gunakan `--autoscale-state /path/ke/state.json` untuk memilih direktori persisten lain yang bisa ditulis proses PaaS. Riwayat sampling menyimpan sampai 720 event per aplikasi di memori. Ekspor bukti uji sebelum restart atau sebelum kebijakan dinonaktifkan.
+Jalankan versi terbaru Cloud API dan PaaS. Pada instalasi standar dengan satu checkout, PaaS membuat `iac-lab/paas/.autoscale-worker.key` dengan mode `0600` saat startup, dan Cloud API membaca file yang sama. Jika proses memakai path berbeda, set `VDC_PAAS_AUTOSCALE_KEY_FILE` pada kedua layanan ke lokasi kunci yang sama. Token worker tidak memiliki izin admin tenant.
+
+PaaS menyimpan status aktif/nonaktif setiap aplikasi pada `.autoscale-state.json`. Gunakan `--autoscale-state /path/ke/state.json` untuk memilih lokasi persisten lain. Riwayat sampling menyimpan sampai 720 event per aplikasi di memori. Ekspor bukti uji sebelum restart atau sebelum kebijakan dinonaktifkan.
 
 Provider juga bisa memakai akun worker yang telah disiapkan melalui `--autoscale-accounts /path/ke/accounts.json` atau `PAAS_AUTOSCALE_ACCOUNTS`. Simpan password pada file mode `0600`. Path `password_file` dihitung dari direktori JSON.
 
@@ -85,7 +87,7 @@ Provider juga bisa memakai akun worker yang telah disiapkan melalui `--autoscale
 
 ### Uji autoscaling di vdc-cluster dari klien
 
-Siapkan tenant uji yang mempunyai kuota dua container host. Untuk membuktikan penambahan dan penghapusan host, mulai ketika tenant baru memakai satu host. Dari PC kampus, gunakan CLI terbaru yang diunduh dari portal dan login sebagai admin tenant jika ini aktivasi pertama.
+Siapkan tenant uji yang mempunyai kuota dua container host. Untuk membuktikan penambahan dan penghapusan host, mulai ketika tenant baru memakai satu host. Dari PC kampus, gunakan CLI terbaru yang diunduh dari portal dan login dengan akun customer di tenant uji.
 
 ```bash
 paas deploy scale-demo nginx:alpine --replicas 1

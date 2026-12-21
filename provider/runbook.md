@@ -35,21 +35,20 @@ Dari PC utama, jalankan `sudo ./cluster.sh hubctl nodes` dan tunggu spoke baru b
 
 ### Menjalankan add-on
 
-Gunakan Cloud API serta skrip hub dan spoke yang mendukung penghapusan VM terverifikasi. Jika cluster masih memakai versi lama, jalankan `sudo ./cluster.sh update all` dari direktori `vdc-cluster/`. Jalankan add-on dari root repo di PC utama dengan direktori state CaaS yang sama dan satu akun Cloud API berperan provider.
+Gunakan Cloud API serta skrip hub dan spoke yang mendukung penghapusan VM terverifikasi. Jika cluster masih memakai versi lama, jalankan `sudo ./cluster.sh update all` dari direktori `vdc-cluster/`. Setelah memperbarui kode Cloud API, restart Cloud API, lalu jalankan add-on dari root repo di PC utama:
 
 ```bash
-export VDC_CONTAINERS_PROVIDER_USER=admin
-read -rsp 'Password akun provider: ' VDC_CONTAINERS_PROVIDER_PASSWORD
-printf '\n'
-export VDC_CONTAINERS_PROVIDER_PASSWORD
+sudo ./vdc-cluster/cluster.sh cloud restart
 ./services/catalog/start-containers.sh
 ```
 
-Untuk layanan yang dijalankan lewat systemd, berikan kedua variabel lewat konfigurasi environment layanan. Pemeriksa berjalan selama add-on aktif dan mencakup semua tenant. `GET /addon/containers/config` menampilkan `automatic_scale_down`, `idle_seconds`, dan `scale_down_interval`. CaaS tetap melayani workload jika kredensial provider belum disiapkan. Gunakan `--idle-seconds 0` untuk menonaktifkan pemeriksa, misalnya saat perlu mempertahankan host kosong yang sudah disiapkan.
+Automatic scale-down aktif secara bawaan tanpa username/password provider. CaaS membuat `vdc-containers/state/.scale-down-worker.key` (mode 0600) saat startup. Cloud API membaca identitas layanan yang sama untuk endpoint internal khusus penghapusan terverifikasi host CaaS yang sudah direservasi dan kosong. Kunci ini tidak memberi akses ke endpoint provider atau tenant biasa. Jangan commit atau bagikan kunci. Jika memakai direktori state khusus, set `VDC_CONTAINERS_STATE` pada kedua layanan; lokasi kunci khusus dapat diatur melalui `VDC_CAAS_SCALE_DOWN_KEY_FILE` pada keduanya. Pada instalasi standar keduanya berjalan di PC hub, dengan URL Cloud API loopback atau HTTPS.
+
+Pemeriksa berjalan selama add-on aktif dan mencakup semua tenant. `GET /addon/containers/config` menampilkan `automatic_scale_down`, `idle_seconds`, dan `scale_down_interval`. Gunakan `--idle-seconds 0` untuk menonaktifkan pemeriksa, misalnya saat perlu mempertahankan host kosong yang sudah disiapkan.
 
 ### Cara kerja
 
-1. Setiap 60 detik, CaaS mencari host `ready` tanpa container atau stack terdaftar. Saat pertama terlihat kosong, CaaS mencatat waktu mulai idle. Host harus kosong setidaknya 900 detik (15 menit). Penempatan workload baru mereset waktu tersebut. Operator bisa mengubah keduanya lewat `--scale-down-interval` dan `--idle-seconds`.
+1. Setiap 30 detik, CaaS mencari host `ready` tanpa container atau stack terdaftar. Saat pertama terlihat kosong, CaaS mencatat waktu mulai idle. Host harus kosong setidaknya 30 detik sejak pertama kali teramati kosong (total normal sekitar 30–60 detik sebelum permintaan penghapusan). Penempatan workload baru mereset waktu tersebut. Operator bisa mengubah keduanya lewat `--scale-down-interval` dan `--idle-seconds`.
 2. Setelah waktunya lewat, CaaS memeriksa ulang inventaris di bawah kunci penempatan tenant dan menandai host `deleting`. Job memeriksa seluruh container Docker, termasuk yang berhenti atau dibuat langsung, dan semua volume Docker melalui SSH. Job kemudian mencocokkan nama, tenant, dan IP host dengan VM aktif di Cloud API.
 3. CaaS meminta penghapusan VM **terverifikasi**. Job CaaS berstatus `finished` setelah spoke mengonfirmasi penghapusan domain libvirt dan disk, job Cloud selesai, dan catatan host terhapus. Gunakan tab **Container hosts**, inventaris VM, dan log job `host-delete-…` untuk memeriksa hasilnya.
 

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import requests
 
@@ -20,7 +21,8 @@ from controller import Api, Error, Paas, SessionExpired, router_name
 
 WORKERS = 4
 EVENT_LIMIT = 720
-SESSION_SECONDS = 3600
+SESSION_SECONDS = 1800
+KEY_HEADER = "X-VDC-PaaS-Worker-Key"
 
 
 class Busy(Error):
@@ -41,6 +43,19 @@ def write_private_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
+def create_worker_key(path):
+    if path.exists():
+        return
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent) as stream:
+        stream.write(secrets.token_hex(32) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+        try:
+            os.link(stream.name, path)
+        except FileExistsError:
+            pass
+
+
 class ManagedAutoscaling:
     def __init__(self, server, accounts_path, state_path, policy):
         self.server = server
@@ -51,8 +66,9 @@ class ManagedAutoscaling:
             for tenant, account in json.loads(accounts_path.read_text()).items():
                 self.accounts[tenant] = (account["username"], accounts_path.parent / account["password_file"])
         self.state_path = Path(state_path)
-        self.generated_path = self.state_path.with_suffix(".accounts.json")
-        self.generated = json.loads(self.generated_path.read_text()) if self.generated_path.exists() else {}
+        self.key_path = getattr(server.settings, "autoscale_key_file", None)
+        legacy_path = self.state_path.with_suffix(".accounts.json")
+        self.generated = json.loads(legacy_path.read_text()) if legacy_path.exists() else {}
         self.apps = {}
         self.disabled = set()
         self.sessions = {}
@@ -92,41 +108,6 @@ class ManagedAutoscaling:
             state.setdefault(tenant, {})[app] = False
         write_private_json(self.state_path, state)
 
-    def save_account(self, tenant, account):
-        # The caller holds the server lock when updating the shared credential file.
-        generated = {**self.generated, tenant: account}
-        write_private_json(self.generated_path, generated)
-        self.generated = generated
-
-    def ensure_account(self, tenant, token, tenant_admin):
-        with self.server.lock:
-            account = self.generated.get(tenant)
-            if tenant in self.accounts or (account and account["ready"]):
-                return
-            if not tenant_admin:
-                raise Error(f"A tenant admin must deploy or enable an app once to prepare autoscaling for {tenant}")
-            if account is None:
-                # Save credentials before asking Cloud to create the account so a
-                # timeout or process restart can retry with the same credentials.
-                account = {"username": "paas-autoscale-" + secrets.token_hex(6),
-                           "password": secrets.token_hex(32), "ready": False}
-                self.save_account(tenant, account)
-        credentials = {key: account[key] for key in ("username", "password")}
-        response = requests.post(self.server.settings.api + "/tenant/users",
-                                 json=credentials, headers={"Authorization": f"Bearer {token}"},
-                                 timeout=10, allow_redirects=False)
-        if response.status_code == 409:
-            # The previous request may have created the account before timing out.
-            self.connect(tenant, **credentials).api.session.close()
-        elif response.status_code == 401:
-            raise SessionExpired("Log in again before enabling autoscaling")
-        elif response.status_code == 403:
-            raise Error(f"A tenant admin must deploy or enable an app once to prepare autoscaling for {tenant}")
-        elif response.status_code != 201:
-            raise Error("Cloud API could not create the tenant autoscaler account")
-        with self.server.lock:
-            self.save_account(tenant, {**account, "ready": True})
-
     def update(self, tenant, app, enabled):
         with self.server.lock:
             key = tenant, app
@@ -152,9 +133,8 @@ class ManagedAutoscaling:
     def enable_on_deploy(self, tenant, app):
         with self.server.lock:
             if (tenant, app) in self.disabled:
-                return False
+                return
             self.update(tenant, app, True)
-            return True
 
     def view(self, tenant, app, history=False):
         with self.server.lock:
@@ -169,22 +149,42 @@ class ManagedAutoscaling:
         session = self.sessions.get(tenant)
         if session and session[0] > time.monotonic():
             return session[1]
+        paas = self.open_session(tenant)
+        if session:
+            session[1].api.session.close()
+        self.sessions[tenant] = (time.monotonic() + SESSION_SECONDS, paas)
+        return paas
+
+    def open_session(self, tenant):
         if tenant in self.accounts:
             username, password_file = self.accounts[tenant]
             try:
                 password = password_file.read_text().strip()
             except OSError:
                 raise Error("Could not read the autoscaler account password file") from None
-        else:
-            account = self.generated.get(tenant)
-            if not account or not account["ready"]:
-                raise Error(f"Autoscaling for {tenant} is waiting for a tenant admin to deploy or enable an app")
-            username, password = account["username"], account["password"]
-        paas = self.connect(tenant, username, password)
-        if session:
-            session[1].api.session.close()
-        self.sessions[tenant] = (time.monotonic() + SESSION_SECONDS, paas)
-        return paas
+            return self.connect(tenant, username, password)
+        if self.key_path:
+            paas = self.delegate(tenant)
+            if paas is not None:
+                return paas
+        account = self.generated.get(tenant)
+        if account and account["ready"]:
+            return self.connect(tenant, account["username"], account["password"])
+        raise Error("Autoscaling needs the provider Cloud API with PaaS worker authentication")
+
+    def delegate(self, tenant):
+        settings = self.server.settings
+        try:
+            key = self.key_path.read_text().strip()
+            response = requests.post(f"{settings.api}/auth/paas-autoscale/{quote(tenant, safe='')}/token",
+                                     headers={KEY_HEADER: key}, timeout=10, allow_redirects=False)
+            if response.status_code == 404:
+                return None  # Allow a saved worker account during a staged Cloud API upgrade.
+            response.raise_for_status()
+            token = response.json()["access_token"]
+        except (OSError, ValueError, KeyError, requests.RequestException):
+            raise Error("Could not get a tenant token from the provider Cloud API") from None
+        return self.tenant_session(tenant, f"paas-autoscale:{tenant}", token)
 
     def connect(self, tenant, username, password):
         settings = self.server.settings
@@ -194,20 +194,24 @@ class ManagedAutoscaling:
                                      timeout=10, allow_redirects=False)
             response.raise_for_status()
             token = response.json()["access_token"]
-            api = Api(portal=settings.caas, token=token)
-            try:
-                response = api.session.get(settings.api + "/auth/me", timeout=10, allow_redirects=False)
-                response.raise_for_status()
-                identity = response.json()
-                if (identity.get("role"), identity.get("tenant"), identity.get("username")) != (
-                    "consumer", tenant, username
-                ):
-                    raise Error("Autoscaler account must be a consumer of this tenant")
-            except Exception:
-                api.session.close()
-                raise
         except (OSError, ValueError, KeyError, requests.RequestException):
             raise Error("Could not authenticate the tenant autoscaler account") from None
+        return self.tenant_session(tenant, username, token)
+
+    def tenant_session(self, tenant, username, token):
+        settings = self.server.settings
+        api = Api(portal=settings.caas, token=token)
+        try:
+            response = api.session.get(settings.api + "/auth/me", timeout=10, allow_redirects=False)
+            response.raise_for_status()
+            identity = response.json()
+            if (identity.get("role"), identity.get("tenant"), identity.get("username")) != (
+                "consumer", tenant, username
+            ):
+                raise Error("Autoscaler needs a consumer session scoped to this tenant")
+        except Exception:
+            api.session.close()
+            raise
         return Paas(api)
 
     def run(self):

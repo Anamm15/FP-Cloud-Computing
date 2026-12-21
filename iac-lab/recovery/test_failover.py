@@ -171,10 +171,15 @@ class Handler(BaseHTTPRequestHandler):
                 rest = p[len("/addon/containers"):]
                 scope = tenant or q.get("tenant")
                 if rest == "/hosts" and m == "GET":
-                    return self.reply(200, [dict(name=h, tenant=t, status="ready", spoke=c.vms[h]["node"],
+                    return self.reply(200, [dict(name=h, tenant=t, status="ready", spoke=c.vms[h]["node"], free_mb=2048,
                                                  containers=[n for (tt, n), s in c.containers.items() if s["host"] == h],
                                                  stacks=[n for (tt, n), hh in c.stacks.items() if hh == h])
                                             for h, t in c.hosts.items() if not scope or t == scope])
+                if rest == "/hosts" and m == "POST":
+                    h = f"ctr-{uuid.uuid4().hex[:4]}"
+                    c.hosts[h] = tenant
+                    c.vm(h, tenant, c.place_on, f"10.0.0.{len(c.vms) + 80}", "lab-container", "dock-alpine-322")
+                    return self.job("/addon/containers")
                 if rest.startswith("/hosts/") and m == "DELETE":
                     h = rest.split("/")[2]
                     if any(s["host"] == h for s in c.containers.values()) or h in c.stacks.values():
@@ -190,12 +195,12 @@ class Handler(BaseHTTPRequestHandler):
                                             if not scope or t == scope])
                 if rest == "" and m == "POST":
                     b = self.body()
-                    host = next((h for h, t in c.hosts.items() if t == tenant), None)
+                    host = b.get("host") or next((h for h, t in c.hosts.items() if t == tenant), None)
                     if host is None:
                         host = f"ctr-{uuid.uuid4().hex[:4]}"
                         c.hosts[host] = tenant
                         c.vm(host, tenant, c.place_on, f"10.0.0.{len(c.vms) + 80}", "lab-container", "dock-alpine-322")
-                    c.containers[(tenant, b["name"])] = dict(b, host=host)
+                    c.containers[(tenant, b["name"])] = dict(b, host=host, status="running")
                     return self.job("/addon/containers")
                 if rest.count("/") == 1 and m == "DELETE":
                     c.containers.pop((scope, rest[1:]))
@@ -203,6 +208,51 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, dict(detail=f"fake: no {m} {p}"))
 
     do_GET = do_POST = do_DELETE = route
+
+
+class FenceGuestTest(unittest.TestCase):
+    """Exercise the spoke fencing protocol without a Cloud API or SSH server."""
+
+    def test_fence_guest_queries_and_verifies_spoke(self):
+        f = failover.Failover.__new__(failover.Failover)
+        f.hubctl = lambda *args: list(args)
+        completed = failover.subprocess.CompletedProcess
+        responses = [completed([], 0, "guest\nother\n", ""),
+                     completed([], 0, "", ""),
+                     completed([], 0, "guest\nother\n", ""),
+                     completed([], 0, "Domain destroyed\n", ""),
+                     completed([], 0, "other\n", "")]
+        with mock.patch.object(failover.subprocess, "run", side_effect=responses) as run:
+            self.assertEqual(f.fence_guest("hv301", "guest"), (True, "stopped; autostart disabled"))
+        self.assertEqual([c.args[0] for c in run.call_args_list], [
+            ["exec", "hv301", "virsh list --all --name"],
+            ["exec", "hv301", "virsh autostart --disable guest"],
+            ["exec", "hv301", "virsh list --name"],
+            ["exec", "hv301", "virsh destroy guest"],
+            ["exec", "hv301", "virsh list --name"],
+        ])
+
+    def test_missing_or_stopped_guest_is_success_but_ssh_failure_is_not(self):
+        f = failover.Failover.__new__(failover.Failover)
+        f.hubctl = lambda *args: list(args)
+        completed = failover.subprocess.CompletedProcess
+        for responses, ok, calls in [
+            ([completed([], 0, "other\n", "")], True, 1),
+            ([completed([], 255, "", "connection failed")], False, 1),
+            ([completed([], 0, "guest\n", ""), completed([], 1, "", "autostart failed")], False, 2),
+            ([completed([], 0, "guest\n", ""), completed([], 0, "", ""),
+              completed([], 0, "", "")], True, 3),
+            ([completed([], 0, "guest\n", ""), completed([], 0, "", ""),
+              completed([], 0, "guest\n", ""), completed([], 0, "", ""),
+              completed([], 0, "guest\n", "")], False, 5),
+            ([completed([], 0, "guest\n", ""), completed([], 0, "", ""),
+              completed([], 0, "guest\n", ""), completed([], 0, "", ""),
+              completed([], 255, "", "connection failed")], False, 5),
+        ]:
+            with self.subTest(responses=responses), \
+                    mock.patch.object(failover.subprocess, "run", side_effect=responses) as run:
+                self.assertEqual(f.fence_guest("hv301", "guest")[0], ok)
+                self.assertEqual(run.call_count, calls)
 
 
 class FailoverTest(unittest.TestCase):
@@ -223,7 +273,17 @@ class FailoverTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.hublog = self.tmp / "hubctl.log"
         hub = self.tmp / "hubctl"
-        hub.write_text(f"#!/bin/sh\necho \"$@\" >> {self.hublog}\n")
+        hub.write_text(f"""#!/bin/sh
+echo "$@" >> {self.hublog}
+case "$*" in
+  *'virsh list --all --name') printf 'web1\\nctr-a1\\nb1\\n' ;;
+  *'virsh list --name')
+    for guest in web1 ctr-a1 b1; do
+      if ! grep -Fxq "exec $2 virsh destroy $guest" {self.hublog}; then printf '%s\\n' "$guest"; fi
+    done ;;
+esac
+exit 0
+""")
         hub.chmod(0o755)
         self.env = mock.patch.dict(os.environ, VDC_API=self.url, VDC_USER="admin", VDC_PASS="x")
         self.env.start()
@@ -291,7 +351,7 @@ class FailoverTest(unittest.TestCase):
         self.assertEqual(self.c.vms[self.c.containers[("tenant-a", "web")]["host"]]["node"], "hv103")
         # tenant-b explicitly waits for the spoke
         self.assertEqual(self.c.vms["b1"]["node"], "hv102")
-        self.assertIn("policy wait", out)
+        self.assertIn("vms: wait", out)
         self.assertIn("after tenant-a", out)
         self.assertIn(("POST", "/addon/containers", "recovery:tenant-a"), self.c.calls)
         # the incident and the generated IaC file
@@ -461,7 +521,7 @@ class FailoverTest(unittest.TestCase):
         self.c.hosts["ctr-b1"] = "tenant-b"
         self.c.stacks[("tenant-b", "compose-demo")] = "ctr-b1"
         _, out = self.quiet(f.evacuate, "hv102")
-        self.assertIn("PaaS recovery needs an after hook", out)
+        self.assertIn("Unknown PaaS container naming", out)
         self.assertIn("Compose stacks need manual recovery", out)
         self.assertIn(("tenant-a", "paas-demo-1"), self.c.containers)
         self.assertIn(("tenant-b", "compose-demo"), self.c.stacks)

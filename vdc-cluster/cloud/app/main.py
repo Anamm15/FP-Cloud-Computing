@@ -10,7 +10,7 @@ from sqlmodel import Session
 from .auth import bootstrap_admin
 from .db import engine, init_db
 from .infra.labhub import LabError
-from .routers import audit, auth, carrier, console, provider, tenant
+from .routers import audit, auth, caas, carrier, console, provider, tenant
 
 log = logging.getLogger("vdc-cloud")
 
@@ -85,7 +85,7 @@ class TunnelGuard:
 
 
 app = FastAPI(title="vdc-cloud", version="1.0", description=DESCRIPTION, openapi_tags=TAGS, lifespan=lifespan)
-for r in (auth.router, tenant.router, provider.router, audit.router, carrier.router, console.router):
+for r in (auth.router, tenant.router, provider.router, audit.router, carrier.router, console.router, caas.router):
     app.include_router(r)
 app.add_middleware(TunnelGuard)
 

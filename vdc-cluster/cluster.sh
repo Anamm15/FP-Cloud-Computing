@@ -1102,6 +1102,12 @@ cmd_edge() {
       n=$(edge_rules "$i")
       # only connections from EDGE_ALLOW to this PC's own address enter VDC-EDGE
       edge_ipt nat PREROUTING -i "$i" ${a:+-d "$a"} -s "$EDGE_ALLOW" -m comment --comment vdc-edge -j VDC-EDGE
+      # A CI runner on this PC uses the same published campus URL, but locally
+      # generated connections never traverse PREROUTING. Apply the same DNAT in
+      # OUTPUT, only for this PC's own campus address and the allowed sources.
+      if [ -n "$a" ]; then
+        edge_ipt nat OUTPUT -d "$a" -s "$EDGE_ALLOW" -m addrtype --dst-type LOCAL -m comment --comment vdc-edge -j VDC-EDGE
+      fi
       # and to the floating IPs: VDC-FIP
       edge_ipt nat PREROUTING -i "$i" -s "$EDGE_ALLOW" -m comment --comment vdc-edge -j VDC-FIP
       # from the lab's view the connection comes from this PC (LABPC_IP), so replies return here

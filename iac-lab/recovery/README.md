@@ -37,9 +37,9 @@ Token berlaku satu jam dan memberi akses consumer di satu tenant. Hanya akun pro
 | `vms` | `rebuild` (bawaan) | Provider melepas registrasi VM yang hilang (`DELETE /provider/vms/NAMA`), lalu `failover.py` menulis manifest IaC (`state/incidents/<ID>/<tenant>.yaml`) berisi nama, flavor, image, alamat IP, campus port, dan floating IP yang sama. Manifest diterapkan dengan `vdc.py apply` memakai token pemulihan tenant. |
 | | `manifest` | Registrasi dilepas dengan cara yang sama, lalu `vdc.py apply` menerapkan `tenant.yaml` milik tenant sendiri. |
 | | `wait` | Guest tetap terdaftar sambil menunggu spoke kembali dan dicatat di insiden. |
-| `containers` | `rebuild` (bawaan) | CaaS melepas registrasi container host yang hilang beserta containernya, lalu membuat host baru di spoke yang sehat saat container biasa dijalankan ulang. Host dengan stack Compose atau aplikasi PaaS tanpa `after:` tetap terdaftar untuk pemulihan manual. |
+| `containers` | `rebuild` (bawaan) | CaaS melepas registrasi container host yang hilang beserta containernya, lalu membuat host baru di spoke yang sehat saat container biasa dijalankan ulang. PaaS terkelola dipulihkan otomatis dari inventaris tenant, tanpa `after:`. Host Compose dan format PaaS tidak dikenal tetap ditahan; PostgreSQL memerlukan backup yang valid. |
 | | `wait` | Container host tetap terdaftar. |
-| `after` | daftar perintah | Dijalankan dari root repo setelah rebuild dengan akses tenant melalui `VDC_TOKEN`. Contohnya Ansible untuk konfigurasi, restore backup, dan `controller.py apply -f apps.yml` untuk aplikasi PaaS. |
+| `after` | daftar perintah | Dijalankan dari root repo setelah rebuild dengan akses tenant melalui `VDC_TOKEN`. Contohnya Ansible dan restore data VM biasa. Tidak diperlukan untuk PaaS terkelola. |
 
 Scheduler hub hanya menempatkan guest di node `Ready`, jadi guest baru otomatis jatuh di spoke yang sehat.
 
@@ -54,7 +54,8 @@ Scheduler hub hanya menempatkan guest di node `Ready`, jadi guest baru otomatis 
 | Campus SSH port (`ssh -p PORT`) | bisa berubah: dipilih ulang oleh hub. Lihat `vdc.py show`. |
 | **Isi disk** | **tidak ikut**. Disk lama ada di laptop yang hilang. Data dipulihkan dari backup di `after:`. |
 | Container biasa | jalan lagi dengan spec yang sama, campus port baru |
-| Aplikasi PaaS | replika kembali lewat `controller.py apply`. Jika router ikut hilang, URL aplikasi berubah ke campus port baru. |
+| Aplikasi PaaS | Replika dan router dipulihkan melalui PaaS controller; replika yang selamat dipertahankan jika sehat. Jika router hilang, URL aplikasi dapat berubah ke campus port baru. |
+| PostgreSQL PaaS | Dump terakhir yang valid dipulihkan; koneksi database aplikasi (DATABASE_URL) diperbarui. Tanpa dump, host database tidak dilepas. |
 | Stack (Compose) | host tetap terdaftar untuk pemulihan dan deploy ulang secara manual |
 
 ### Waktu pemulihan (RTO) dan data (RPO)
@@ -91,7 +92,7 @@ Scheduler hub hanya menempatkan guest di node `Ready`, jadi guest baru otomatis 
 
    `recovery.yaml` dan folder `state/` sudah ada di `.gitignore`, jadi tidak ikut ter-commit.
 
-5. **Siapkan backup untuk guest yang punya data.** Contohnya `deploy/backup.sh` untuk PaaS storage, atau `mysqldump` terjadwal untuk contoh ex3. Restore-nya masukkan ke `after:`.
+5. **Siapkan backup untuk guest yang punya data.** Contohnya `deploy/backup.sh` untuk PaaS storage, atau `mysqldump` terjadwal untuk contoh ex3. Restore VM dan database non-PaaS masukkan ke `after:`. PostgreSQL PaaS memiliki backup otomatis saat watcher aktif.
 
 ## 4. Menjalankan
 
@@ -194,7 +195,72 @@ iac-lab/.venv/bin/python -m unittest iac-lab/recovery/test_failover.py
 
 ## 8. Batasan
 
-- **Data tidak ikut.** Tanpa shared storage, RPO sama dengan umur backup terakhir.
-- **Jendela tabrakan saat spoke kembali.** Spoke yang hanya putus jaringan tetap menjalankan salinan lama. Saat tersambung lagi, salinan itu bisa hidup paling lama satu `interval_seconds` sebelum di-fence, dengan nama dan IP yang sama dengan VM baru. Jika laptop sempat mati, salinan lama tidak di-autostart karena hub tidak lagi mendaftarkannya. Supaya jendela ini sekecil mungkin, pengawas harus selalu berjalan.
+- **Disk tidak ikut.** Tanpa shared storage, RPO sama dengan umur backup terakhir. Backup PostgreSQL PaaS bukan backup volume Docker umum.
+- **Jendela tabrakan saat spoke kembali.** Spoke yang hanya putus jaringan tetap menjalankan salinan lama dengan nama dan IP yang sama dengan VM baru. Saat tersambung lagi, trafik dapat kembali sebelum heartbeat hub melaporkan `Ready`. Pengawas melakukan fencing pada putaran berikutnya setelah `Ready`: nonaktifkan autostart pada spoke lama, hentikan domain, dan verifikasi domain tidak lagi aktif. Jika SSH/virsh gagal, fencing belum selesai dan akan diulang. Fencing ini bukan isolasi jaringan sebelum reconnect; durasi tabrakan tidak dijamin satu `interval_seconds`. Jika terjadi `REMOTE HOST IDENTIFICATION HAS CHANGED`, jangan lewati verifikasi SSH atau langsung hapus `known_hosts`: selesaikan fencing, periksa penempatan VM di hub, dan verifikasi key melalui konsol VM pengganti. Jika laptop sempat mati, salinan lama tidak di-autostart oleh agent karena hub tidak lagi mendaftarkannya.
 - **Sumber daya yang dibuat di luar manifest** (misalnya extra IP atau port ke alamat yang bukan milik VM) tidak dibuat ulang otomatis. Masukkan ke `after:`.
 - **Pengawas berjalan di laptop hub.** Jika laptop hub yang mati, tidak ada yang bisa dipulihkan, karena hub sendiri adalah titik tunggal (*single point of failure*) di kit ini.
+
+
+## 9. Recovery otomatis PaaS (tenant hafiz/rifqy dan tenant baru)
+
+Tidak perlu membuat manifest aplikasi atau memasukkan password setiap tenant ke
+`recovery.yaml`. Biarkan `tenants: {}`. Recovery menggunakan token tenant sementara
+yang diterbitkan Cloud API dan registry CaaS sebagai sumber spesifikasi.
+
+1. Deteksi spoke NotReady dan tunggu grace period. Simpan inventaris guest.
+2. Identifikasi router `paas-APP-router`, replika `paas-APP-rNN-REVISION`, dan storage
+   `paasdb-NAME`. Ambil spesifikasi image, port, environment dan jumlah replika, termasuk
+   replika yang masih sehat di spoke lain. Jika router masih dapat diakses, gunakan daftar
+   backend aktifnya. Jika router hilang, registry harus berisi satu revisi yang konsisten.
+3. Validasi backup database sebelum melepas host yang mengandung storage. Lepas registrasi
+   yang hilang, bukan guest yang sudah ditempatkan kembali pada spoke sehat.
+4. Pulihkan PostgreSQL terlebih dahulu dari dump terakhir. Buat router jika hilang,
+   buat replika yang hilang pada host fisik yang berbeda, perbarui DATABASE_URL jika
+   database pindah, dan muat ulang Nginx. Verifikasi HTTP tiap replika.
+5. Simpan checkpoint di incident.json. Status `pending` berarti belum selesai dan akan
+   dicoba lagi dari snapshot yang sama. `held/partial` berarti ada guest yang sengaja
+   tidak dipulihkan; hanya `done` berarti semua pekerjaan yang dipilih selesai.
+   Jika spoke asli kembali sebelum registrasi dilepas, pembatalan lebih aman daripada
+   menghapus guest yang sudah kembali. Pada insiden parsial, guest asli yang sudah
+   kembali tidak dilepas otomatis.
+
+### Backup PostgreSQL
+
+`backup_interval_seconds: 300` adalah default (0 menonaktifkan pengambilan backup baru).
+Pada putaran sehat pertama, watcher mengambil dump dari setiap storage PostgreSQL
+PaaS; kemudian mengulangnya berkala. Backup disimpan di `state/backups/` pada hub,
+dengan permission 0600, fingerprint konfigurasi, waktu backup dan checksum SHA-256.
+Dump dibatasi 8 MiB untuk jalur exec CaaS lab; backup yang gagal atau terlalu
+besar tidak menimpa backup sebelumnya. Salinan dump yang dipilih disimpan bersama
+insiden sehingga retry memakai data yang sama.
+
+**Sebelum melepas spoke untuk menguji database**, tunggu log
+`database backup paasdb-NAME: ok`. Tanpa backup yang valid watcher tidak akan
+menginisialisasi PostgreSQL kosong atau menghapus registrasi host database.
+Jika dump gagal karena ukuran/waktu, gunakan strategi backup eksternal yang sesuai.
+RPO aktual adalah usia dump terakhir yang berhasil, bukan jaminan tepat 300 detik.
+Backup berisi data dan konfigurasi sensitif; jangan commit atau membagikan state.
+Backup ini tersimpan di hub, bukan di lokasi off-site.
+
+### Uji dengan data nonproduksi
+
+Dari root repository, setelah Cloud API dan portal/CaaS aktif:
+
+```bash
+sudo --preserve-env=VDC_API,VDC_USER,VDC_PASS \
+  iac-lab/.venv/bin/python iac-lab/recovery/failover.py watch
+```
+
+Pastikan semua spoke Ready dan backup database berhasil sebelum memutus satu spoke.
+Lihat log `recover PaaS app APP: ok`, `restore database NAME: ok` jika relevan,
+dan `incident ... done`. Pastikan API publik/portal menampilkan router yang baru
+(jika router hilang, campus port dapat berubah), hitung replika dan cek data.
+Sambungkan spoke lama lagi dan pastikan fencing berhasil. Jangan jalankan dua
+watcher atau lakukan deploy/scale manual bersamaan dengan recovery; koordinasi
+mutasi lintas proses dengan PaaS server belum merupakan transaksi atomik.
+
+Tes tanpa membuka socket lokal:
+
+```bash
+iac-lab/.venv/bin/python -m unittest discover -s iac-lab/recovery -p test_paas_recovery.py -v
+```

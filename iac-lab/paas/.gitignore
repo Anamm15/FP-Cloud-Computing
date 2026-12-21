@@ -2,3 +2,4 @@
 .venv/
 .autoscale-state.json
 .autoscale-state.accounts.json
+.autoscale-worker.key

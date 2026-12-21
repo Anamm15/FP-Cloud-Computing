@@ -20,7 +20,9 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
+import stat
 import sqlite3
 import subprocess
 import sys
@@ -56,9 +58,10 @@ class Conf:
     ssh = ["ssh"]
     timeout_vm = 900             # s: VM creation job
     timeout_ssh = 600            # s: until a new host answers SSH
-    idle_seconds = 900          # s: an empty host can still be reused during this window
-    scale_down_interval = 60    # s: between automatic scale-down checks
+    idle_seconds = 30          # s: an empty host can still be reused during this window
+    scale_down_interval = 30    # s: between automatic scale-down checks
     auto_scale_down = False
+    scale_down_key_file = None
 
 
 def now():
@@ -136,27 +139,20 @@ class Kit:
     def __init__(self, token):
         self.token = token
 
-    @classmethod
-    def provider_login(cls, username, password):
-        form = urllib.parse.urlencode({"username": username, "password": password}).encode()
-        req = urllib.request.Request(Conf.api + "/auth/token", data=form, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=30) as response:
-                login = json.load(response)
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            raise Fail(502, "Cloud API provider login failed") from e
-        if login.get("role") != "provider" or not login.get("access_token"):
-            raise Fail(403, "automatic scale-down requires a Cloud API provider account")
-        return cls(login["access_token"])
+    def authorize(self, request):
+        request.add_header("Authorization", "Bearer " + self.token)
+
+    def open_request(self, request):
+        return urllib.request.urlopen(request, timeout=120)
 
     def call(self, method, path, body=None, ok404=False):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(Conf.api + path, data=data, method=method)
-        req.add_header("Authorization", "Bearer " + self.token)
+        self.authorize(req)
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with self.open_request(req) as r:
                 raw = r.read()
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as e:
@@ -166,7 +162,7 @@ class Kit:
                 detail = json.loads(e.read()).get("detail")
             except Exception:
                 detail = None
-            raise Fail(e.code if e.code in (401, 403, 404, 409, 422) else 502,
+            raise Fail(e.code if e.code in (401, 403, 404, 409, 422, 503) else 502,
                        f"cloud API {method} {path}: {detail or e.reason}")
         except (urllib.error.URLError, OSError) as e:
             raise Fail(502, f"cloud API at {Conf.api} does not answer ({getattr(e, 'reason', e)})")
@@ -181,6 +177,59 @@ class Kit:
                 raise Fail(409, f"job {job_id}: {j.get('error') or j['state']}")
             time.sleep(3)
         raise Fail(504, f"job {job_id} did not finish in {limit} s")
+
+
+SCALE_DOWN_ACTOR = "caas-scale-down"
+SCALE_DOWN_HEADER = "X-VDC-CaaS-Worker-Key"
+SCALE_DOWN_API = "/internal/caas"
+
+
+def scale_down_key_path():
+    return Conf.scale_down_key_file or os.path.join(Conf.state, ".scale-down-worker.key")
+
+
+def read_scale_down_key():
+    path = scale_down_key_path()
+    with open(path, "rb") as f:
+        mode = os.fstat(f.fileno()).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            raise OSError("CaaS scale-down worker key must be private (0600)")
+        key = f.read(256).strip()
+    if not re.fullmatch(rb"[0-9a-f]{64}", key):
+        raise OSError("CaaS scale-down worker key is invalid")
+    return key.decode("ascii")
+
+
+def ensure_scale_down_key():
+    """Generate the local service identity once; no provider account is needed."""
+    path = scale_down_key_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_hex(32) + "\n")
+    read_scale_down_key()
+
+
+class ScaleDownKit(Kit):
+    """Authenticate only to Cloud API's internal verified scale-down routes."""
+    def __init__(self):
+        self.key = read_scale_down_key()
+        parsed = urllib.parse.urlsplit(Conf.api)
+        if parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in
+                                             ("127.0.0.1", "localhost", "::1")):
+            raise Fail(503, "CaaS scale-down requires a loopback or HTTPS Cloud API URL")
+
+    def authorize(self, request):
+        # Don't forward the private key if a server unexpectedly redirects.
+        request.add_unredirected_header(SCALE_DOWN_HEADER, self.key)
+
+    def open_request(self, request):
+        # This local control-plane request must not go through a proxy.
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=120)
 
 
 _who = {}
@@ -790,6 +839,7 @@ def job_delete_stack(log, kit, me, s):
 def job_delete_host(log, kit, me, h, verify_empty=False, automatic=False):
     side = "/provider" if me["role"] == "provider" else "/tenant"
     deletion_requested = False
+    verify_empty = verify_empty or automatic
     try:
         if automatic:
             log(f"automatic scale-down after at least {Conf.idle_seconds} s empty in CaaS")
@@ -800,17 +850,24 @@ def job_delete_host(log, kit, me, h, verify_empty=False, automatic=False):
             if ssh(h, command, timeout=30):
                 raise Fail(409, f"{h['name']} still has Docker containers or volumes")
         if automatic:
-            tenant = urllib.parse.quote(h["tenant"], safe="")
-            matches = kit.call("GET", f"/provider/vms?tenant={tenant}")
-            if not any(vm["name"] == h["name"] and vm["tenant"] == h["tenant"] and vm["ip"] == h["ip"]
-                       and vm["status"] == "active" for vm in matches):
-                raise Fail(409, f"{h['name']}: Cloud API VM does not match the ready CaaS host")
-        path = f"{side}/vms/{h['name']}"
-        if verify_empty:
-            path += "/verified"
-        log(f"deleting VM {h['name']} (DELETE {path})")
-        deletion_requested = True
-        r = kit.call("DELETE", path, ok404=not verify_empty)
+            path = f"{SCALE_DOWN_API}/hosts/{h['name']}/scale-down"
+            log(f"requesting verified VM deletion for {h['name']} as {SCALE_DOWN_ACTOR}")
+            try:
+                r = kit.call("POST", path, {"tenant": h["tenant"], "ip": h["ip"], "flavor": h["flavor"]})
+            except Fail as e:
+                # A normal authorization/inventory refusal didn't queue a delete.
+                # An ambiguous transport failure still requires manual inspection.
+                deletion_requested = e.code == 502
+                raise
+            deletion_requested = True
+            side = SCALE_DOWN_API
+        else:
+            path = f"{side}/vms/{h['name']}"
+            if verify_empty:
+                path += "/verified"
+            log(f"deleting VM {h['name']} (DELETE {path})")
+            deletion_requested = True
+            r = kit.call("DELETE", path, ok404=not verify_empty)
         if verify_empty and not (r and r.get("job")):
             raise Fail(502, "Cloud API did not return a verified VM delete job")
         if r and r.get("job"):
@@ -845,7 +902,7 @@ IDLE_HOST = """status='ready'
 """
 
 
-def scale_down_once(username, password):
+def scale_down_once():
     checked = time.time()
     cutoff = checked - Conf.idle_seconds
     x(f"UPDATE hosts SET empty_since=? WHERE empty_since IS NULL AND {IDLE_HOST}", (checked,))
@@ -853,8 +910,9 @@ def scale_down_once(username, password):
                    (cutoff,))
     if not candidates:
         return
-    kit = Kit.provider_login(username, password)
-    actor = dict(username=username, role="provider")
+    kit = ScaleDownKit()
+    kit.call("GET", f"{SCALE_DOWN_API}/health")
+    actor = dict(username=SCALE_DOWN_ACTOR, role="service")
     for candidate in candidates:
         lock = tenant_lock(candidate["tenant"])
         if not lock.acquire(blocking=False):
@@ -868,10 +926,10 @@ def scale_down_once(username, password):
             lock.release()
 
 
-def watch_idle_hosts(stop, username, password):
+def watch_idle_hosts(stop):
     while not stop.is_set():
         try:
-            scale_down_once(username, password)
+            scale_down_once()
         except Exception as exc:                       # keep watching after API or database errors
             print(f"vdc-containers: automatic scale-down: {exc}", file=sys.stderr, flush=True)
         stop.wait(Conf.scale_down_interval)
@@ -1311,10 +1369,12 @@ def main(argv=None):
                     help="directory of container-flavors.json and container-images.json")
     ap.add_argument("--cache-dir", default=env("VDC_CONTAINERS_CACHE", ""),
                     help="optional directory of Alpine package bundles and Docker image archives")
-    ap.add_argument("--idle-seconds", type=int, default=env("VDC_CONTAINERS_IDLE_SECONDS", "900"),
+    ap.add_argument("--idle-seconds", type=int, default=env("VDC_CONTAINERS_IDLE_SECONDS", str(Conf.idle_seconds)),
                     help="minimum empty time before automatic scale-down (0 disables it)")
-    ap.add_argument("--scale-down-interval", type=int, default=env("VDC_CONTAINERS_SCALE_DOWN_INTERVAL", "60"),
+    ap.add_argument("--scale-down-interval", type=int, default=env("VDC_CONTAINERS_SCALE_DOWN_INTERVAL", str(Conf.scale_down_interval)),
                     help="seconds between automatic scale-down checks")
+    ap.add_argument("--scale-down-key-file", default=env("VDC_CAAS_SCALE_DOWN_KEY_FILE"),
+                    help="private local service key; generated automatically if absent")
     ap.add_argument("--check", action="store_true", help="check the API and the SSH key, then exit")
     ap.add_argument("--quiet", action="store_true", help="no request log")
     a = ap.parse_args(argv)
@@ -1333,9 +1393,8 @@ def main(argv=None):
     Conf.host_ports = (int(lo), int(hi or lo))
     Conf.ssh = shlex.split(env("VDC_CONTAINERS_SSH", "ssh"))
     Conf.idle_seconds, Conf.scale_down_interval = a.idle_seconds, a.scale_down_interval
-    provider_user = env("VDC_CONTAINERS_PROVIDER_USER")
-    provider_password = env("VDC_CONTAINERS_PROVIDER_PASSWORD")
-    Conf.auto_scale_down = bool(a.idle_seconds and provider_user and provider_password)
+    Conf.scale_down_key_file = a.scale_down_key_file
+    Conf.auto_scale_down = bool(a.idle_seconds)
     pub = ensure_key()
     if a.check:
         try:
@@ -1346,6 +1405,11 @@ def main(argv=None):
         except (urllib.error.URLError, OSError) as e:
             print(f"vdc-containers: the cloud API at {Conf.api} does not answer ({getattr(e, 'reason', e)})", file=sys.stderr)
             return 1
+    if Conf.auto_scale_down:
+        try:
+            ensure_scale_down_key()
+        except OSError as e:
+            ap.error(f"cannot initialize CaaS scale-down worker: {e}")
     db()
     srv = ThreadingHTTPServer((a.bind, a.port), Handler)
     srv.quiet = a.quiet
@@ -1355,11 +1419,10 @@ def main(argv=None):
     if Conf.auto_scale_down:
         print(f"automatic scale-down: empty for {Conf.idle_seconds} s, checked every {Conf.scale_down_interval} s",
               flush=True)
-        threading.Thread(target=watch_idle_hosts, args=(stop, provider_user, provider_password),
+        threading.Thread(target=watch_idle_hosts, args=(stop,),
                          name="idle-host-scale-down", daemon=True).start()
-    elif a.idle_seconds:
-        print("automatic scale-down disabled: set VDC_CONTAINERS_PROVIDER_USER and VDC_CONTAINERS_PROVIDER_PASSWORD",
-              file=sys.stderr, flush=True)
+    else:
+        print("automatic scale-down disabled by --idle-seconds 0", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

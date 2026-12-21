@@ -220,7 +220,7 @@ Jika URL belum merespons, periksa `curl -fsS http://IP_PRIVAT_VM:8080/` dari lap
 2. Kurangi replika workload dahulu. Dengan `TOKEN` provider atau consumer yang sesuai di environment, jalankan `./services/catalog/scale-down.sh --tenant tenant-a` dari root repo untuk melihat kandidat. Setelah memastikan host kosong dan sehat, jalankan mode `--apply NAMA_HOST` pada host tersebut. Konfirmasi job `finished`, VM hilang dari inventaris, dan aplikasi yang tersisa masih merespons.
 3. Untuk pemeliharaan terencana, pindahkan atau bangun ulang guest di spoke lain setelah menyiapkan kapasitas dan cadangan. Setelah jumlah guest nol, lakukan `lab-agent leave` lalu hentikan spoke dari laptop pemiliknya. Saat kembali, nyalakan VM yang sama, jalankan `lab-agent join`, lalu cek `Ready` dari laptop hub.
 4. Saat koneksi terputus sementara, pertahankan disk dan registrasi guest. Periksa handshake dan pulihkan spoke yang sama. Jika disk hilang permanen, isolasi spoke lama, pulihkan workload dari manifest dan cadangan ke spoke pengganti, lalu verifikasi URL layanan. Ikuti urutan pembersihan registrasi dan pemulihan pada [runbook provider](provider/runbook.md#5-unplanned-loss-and-recovery).
-5. **Pemulihan otomatis.** Jalankan pengawas `failover.py` di laptop hub agar guest dari spoke yang putus melebihi masa tunggu dibangun ulang di spoke lain dengan nama, alamat, campus port, dan floating IP yang sama. Pengawas juga menghentikan salinan basi saat spoke lama tersambung lagi. Pembangunan ulang memakai IaC lab: `vdc.py apply` untuk VM, CaaS untuk container, dan `controller.py apply` untuk aplikasi PaaS. Siapkan `recovery.yaml`, lalu lihat rencananya dengan `iac-lab/.venv/bin/python iac-lab/recovery/failover.py status`. [Panduan pemulihan otomatis](iac-lab/recovery/README.md)
+5. **Pemulihan otomatis.** Jalankan pengawas `failover.py` di laptop hub agar guest dari spoke yang putus melebihi masa tunggu dibangun ulang di spoke lain dengan nama, alamat, campus port, dan floating IP yang sama. Pengawas juga menghentikan salinan basi saat spoke lama tersambung lagi. Pembangunan ulang memakai IaC lab: `vdc.py apply` untuk VM, CaaS untuk container, dan rekonsiliasi PaaS otomatis dari inventaris tenant. PostgreSQL PaaS dipulihkan dari backup terakhir yang valid; router CaaS yang dibuat ulang dapat memperoleh campus port baru. Siapkan `recovery.yaml`, lalu lihat rencananya dengan `iac-lab/.venv/bin/python iac-lab/recovery/failover.py status`. [Panduan pemulihan otomatis](iac-lab/recovery/README.md)
 
 ## Fase 5 — Test Acceptance
 
@@ -244,7 +244,7 @@ read -rp 'URL portal consumer: ' portal_url
 iac-lab/paas/.venv/bin/python iac-lab/paas/server.py --public-url "$portal_url"
 ```
 
-Deploy PaaS mengaktifkan autoscaling sesuai konfigurasi provider. Deploy pertama oleh admin tenant menyiapkan akun worker, dan pelanggan mengambil hasil load test lewat CLI. [Panduan autoscaling dari klien](iac-lab/paas/README.md#autoscaling-berbasis-rps)
+Deploy PaaS dari akun customer langsung memakai autoscaling sesuai konfigurasi provider. Cloud API menerbitkan token worker yang hanya berlaku di tenant aplikasi, dan pelanggan mengambil hasil load test lewat CLI. [Panduan autoscaling dari klien](iac-lab/paas/README.md#autoscaling-berbasis-rps)
 
 **Terminal portal di laptop hub.** Hentikan portal Fase 3 dengan `Ctrl+C`, lalu jalankan kembali dengan add-on PaaS dan konfigurasi meter yang sama.
 
