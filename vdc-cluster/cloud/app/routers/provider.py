@@ -7,11 +7,11 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlmodel import Session, select
 
 from .. import config, metering, tasks
-from ..auth import Caller, hash_password, require_role
+from ..auth import Caller, hash_password, make_recovery_token, require_role
 from ..db import Flavor, Job, Tenant, User, Vm, WorkerBeat, get_session, now, utc
 from ..infra import cluster as hub_cluster, images as hub_images, labhub, nodes as hub_nodes
 from ..schemas import (Accepted, FlavorModel, ImageIn, ImageOut, JobOut, NodeOut, ProviderUserIn, Quota,
-                       SpokeAdd, TenantIn, TenantOut, TenantUpdate, UsageReport, UserOut, VmOut)
+                       SpokeAdd, TenantIn, TenantOut, TenantUpdate, Token, UsageReport, UserOut, VmOut)
 from ..services import (power_job, audit, enqueue, hub_call, job_view, network_counts, pick_network, vm_views)
 from ..schemas import ExtraIpOut, FloatingIpOut, PortOut
 from ..schemas import CandidatesIn, PlacementOut, SchedulerOut, TenantPolicyIn
@@ -70,6 +70,17 @@ def onboard(body: TenantIn, c: Caller = Depends(provider), s: Session = Depends(
     audit(s, c, "tenant.create", body.name, detail=f"VNI {vni}, subnet {subnet}, admin {body.admin_username}, "
           f"internet {'on' if body.internet else 'off'}", tenant=body.name)
     return tenant_out(s, t)
+
+
+@router.post("/tenants/{name}/recovery-token", response_model=Token, tags=[CUST],
+             summary="Issue a temporary, non-admin tenant token for guest recovery")
+def recovery_token(name: str, response: Response, c: Caller = Depends(provider),
+                   s: Session = Depends(get_session)):
+    tenant = tenant_or_404(s, name)
+    token = make_recovery_token(tenant)
+    audit(s, c, "recovery.token", name, tenant=name)
+    response.headers["Cache-Control"] = "no-store"
+    return Token(access_token=token, role="consumer", tenant=name)
 
 
 def unmanaged_on_hub(s: Session):

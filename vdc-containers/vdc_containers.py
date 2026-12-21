@@ -56,6 +56,9 @@ class Conf:
     ssh = ["ssh"]
     timeout_vm = 900             # s: VM creation job
     timeout_ssh = 600            # s: until a new host answers SSH
+    idle_seconds = 900          # s: an empty host can still be reused during this window
+    scale_down_interval = 60    # s: between automatic scale-down checks
+    auto_scale_down = False
 
 
 def now():
@@ -72,7 +75,8 @@ class Fail(Exception):
 # ------------------------------------------------------------------------------- database
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS hosts (name TEXT PRIMARY KEY, tenant TEXT, ip TEXT, user TEXT, root TEXT,
-    flavor TEXT, vcpus INTEGER, mem_mb INTEGER, status TEXT, error TEXT, created TEXT, spoke TEXT);
+    flavor TEXT, vcpus INTEGER, mem_mb INTEGER, status TEXT, error TEXT, created TEXT, spoke TEXT,
+    empty_since REAL);
 CREATE TABLE IF NOT EXISTS containers (tenant TEXT, name TEXT, host TEXT, image TEXT, command TEXT,
     cpus REAL, mem_mb INTEGER, env TEXT, ports TEXT, expose TEXT, address TEXT, floating_ip TEXT,
     status TEXT, error TEXT, created TEXT, flavor TEXT, PRIMARY KEY (tenant, name));
@@ -96,8 +100,11 @@ def db():
         _db.executescript(SCHEMA)
         if "flavor" not in {row["name"] for row in _db.execute("PRAGMA table_info(containers)")}:
             _db.execute("ALTER TABLE containers ADD COLUMN flavor TEXT")
-        if "spoke" not in {row["name"] for row in _db.execute("PRAGMA table_info(hosts)")}:
+        columns = {row["name"] for row in _db.execute("PRAGMA table_info(hosts)")}
+        if "spoke" not in columns:
             _db.execute("ALTER TABLE hosts ADD COLUMN spoke TEXT")
+        if "empty_since" not in columns:
+            _db.execute("ALTER TABLE hosts ADD COLUMN empty_since REAL")
         # a job that was running when the service stopped will not finish
         _db.execute("UPDATE jobs SET state='failed', error='interrupted: the service stopped', ended=? "
                     "WHERE state IN ('queued','started')", (now(),))
@@ -128,6 +135,19 @@ class Kit:
     """the cloud API, with one caller's token"""
     def __init__(self, token):
         self.token = token
+
+    @classmethod
+    def provider_login(cls, username, password):
+        form = urllib.parse.urlencode({"username": username, "password": password}).encode()
+        req = urllib.request.Request(Conf.api + "/auth/token", data=form, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                login = json.load(response)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise Fail(502, "Cloud API provider login failed") from e
+        if login.get("role") != "provider" or not login.get("access_token"):
+            raise Fail(403, "automatic scale-down requires a Cloud API provider account")
+        return cls(login["access_token"])
 
     def call(self, method, path, body=None, ok404=False):
         data = json.dumps(body).encode() if body is not None else None
@@ -624,6 +644,7 @@ def job_create_container(log, kit, me, spec):
                     p["host_port"] = hp
             x("UPDATE containers SET host=?, ports=? WHERE tenant=? AND name=?",
               (h["name"], json.dumps(ports), tenant, spec["name"]))
+            x("UPDATE hosts SET empty_since=NULL WHERE name=?", (h["name"],))
         seed_container_image(h, spec["image"], log)
         run = ["run", "--name", spec["name"], "--label", "vdc.managed=1", "--label", f"vdc.tenant={tenant}",
                "--label", f"vdc.cpus={spec['cpus']}", "--restart", "unless-stopped", "--cpus", spec["cpus"], "--memory", f"{spec['mem_mb']}m"]
@@ -735,6 +756,7 @@ def job_create_stack(log, kit, me, spec):
             if clash:
                 raise Fail(409, f"{h['name']}: host port(s) {clash} already used there")
             x("UPDATE stacks SET host=? WHERE tenant=? AND name=?", (h["name"], tenant, spec["name"]))
+            x("UPDATE hosts SET empty_since=NULL WHERE name=?", (h["name"],))
         out = ssh(h, ["stack", "up", spec["name"]], stdin=spec["compose"], timeout=1200, log=log)
         for line in out.splitlines()[-5:]:
             log(f"{h['name']}: {line}")
@@ -765,16 +787,24 @@ def job_delete_stack(log, kit, me, s):
     log(f"stack {s['name']} deleted")
 
 
-def job_delete_host(log, kit, me, h, verify_empty=False):
+def job_delete_host(log, kit, me, h, verify_empty=False, automatic=False):
     side = "/provider" if me["role"] == "provider" else "/tenant"
     deletion_requested = False
     try:
+        if automatic:
+            log(f"automatic scale-down after at least {Conf.idle_seconds} s empty in CaaS")
         if verify_empty:
             log(f"checking Docker containers and volumes on {h['name']}")
             check = "docker container ls --all --quiet; docker volume ls --quiet"
             command = f"{h['root'] or ''} sh -ec {shlex.quote(check)}".strip()
             if ssh(h, command, timeout=30):
                 raise Fail(409, f"{h['name']} still has Docker containers or volumes")
+        if automatic:
+            tenant = urllib.parse.quote(h["tenant"], safe="")
+            matches = kit.call("GET", f"/provider/vms?tenant={tenant}")
+            if not any(vm["name"] == h["name"] and vm["tenant"] == h["tenant"] and vm["ip"] == h["ip"]
+                       and vm["status"] == "active" for vm in matches):
+                raise Fail(409, f"{h['name']}: Cloud API VM does not match the ready CaaS host")
         path = f"{side}/vms/{h['name']}"
         if verify_empty:
             path += "/verified"
@@ -797,6 +827,56 @@ def job_delete_host(log, kit, me, h, verify_empty=False):
         raise
 
 
+def start_host_deletion(kit, me, host, verify_empty, automatic=False):
+    """Reserve the host before releasing its tenant's placement lock."""
+    jid = new_job(dict(me, tenant=host["tenant"]), "host-delete", host["name"])
+    x("UPDATE hosts SET status='deleting', empty_since=NULL WHERE name=?", (host["name"],))
+    run_job(jid, job_delete_host, kit, me, host, verify_empty, automatic)
+    return jid
+
+
+# Grace starts when the scanner first observes an empty host. Placement resets it,
+# including when a workload is placed and removed between scans.
+IDLE_HOST = """status='ready'
+    AND NOT EXISTS (SELECT 1 FROM containers c WHERE c.host=hosts.name
+                    OR (c.tenant=hosts.tenant AND c.host IS NULL AND c.status='creating'))
+    AND NOT EXISTS (SELECT 1 FROM stacks s WHERE s.host=hosts.name
+                    OR (s.tenant=hosts.tenant AND s.host IS NULL AND s.status='creating'))
+"""
+
+
+def scale_down_once(username, password):
+    checked = time.time()
+    cutoff = checked - Conf.idle_seconds
+    x(f"UPDATE hosts SET empty_since=? WHERE empty_since IS NULL AND {IDLE_HOST}", (checked,))
+    candidates = q(f"SELECT name, tenant FROM hosts WHERE empty_since<=? AND {IDLE_HOST} ORDER BY empty_since, name",
+                   (cutoff,))
+    if not candidates:
+        return
+    kit = Kit.provider_login(username, password)
+    actor = dict(username=username, role="provider")
+    for candidate in candidates:
+        lock = tenant_lock(candidate["tenant"])
+        if not lock.acquire(blocking=False):
+            continue
+        try:
+            rows = q(f"SELECT * FROM hosts WHERE name=? AND tenant=? AND empty_since<=? AND {IDLE_HOST}",
+                     (candidate["name"], candidate["tenant"], cutoff))
+            if rows:
+                start_host_deletion(kit, actor, rows[0], verify_empty=True, automatic=True)
+        finally:
+            lock.release()
+
+
+def watch_idle_hosts(stop, username, password):
+    while not stop.is_set():
+        try:
+            scale_down_once(username, password)
+        except Exception as exc:                       # keep watching after API or database errors
+            print(f"vdc-containers: automatic scale-down: {exc}", file=sys.stderr, flush=True)
+        stop.wait(Conf.scale_down_interval)
+
+
 # ------------------------------------------------------------------------------- views
 def one_host(name):
     r = q("SELECT * FROM hosts WHERE name=?", (name,))
@@ -806,7 +886,7 @@ def one_host(name):
 def host_out(h):
     return dict(name=h["name"], tenant=h["tenant"], ip=h["ip"], flavor=h["flavor"], vcpus=h["vcpus"], mem_mb=h["mem_mb"],
                 free_mb=max(0, free_mb(h)), status=h["status"], error=h["error"], created=h["created"], spoke=h["spoke"],
-                physical_host_id=physical_host_id(h["spoke"]),
+                physical_host_id=physical_host_id(h["spoke"]), empty_since=h["empty_since"],
                 containers=[c["name"] for c in q("SELECT name FROM containers WHERE host=?", (h["name"],))],
                 stacks=[s["name"] for s in q("SELECT name FROM stacks WHERE host=?", (h["name"],))])
 
@@ -1043,7 +1123,8 @@ class Handler(BaseHTTPRequestHandler):
             return 200, dict(host_flavor=Conf.host_flavor, host_image=Conf.host_image, max_hosts=Conf.max_hosts,
                              reserve_mb=Conf.reserve_mb, host_ports=f"{Conf.host_ports[0]}-{Conf.host_ports[1]}",
                              expose=list(EXPOSE), catalog=Conf.catalog, host_selection=True, spoke_placement=True, physical_host_placement=True,
-                             verified_scale_down=True)
+                             verified_scale_down=True, automatic_scale_down=Conf.auto_scale_down,
+                             idle_seconds=Conf.idle_seconds, scale_down_interval=Conf.scale_down_interval)
         if p == ["usage"] and m == "GET":
             if role != "provider":
                 raise Fail(403, "provider role required")
@@ -1106,9 +1187,7 @@ class Handler(BaseHTTPRequestHandler):
                         o = host_out(h)
                         if o["containers"] or o["stacks"]:
                             raise Fail(409, f"{h['name']} still runs {', '.join(o['containers'] + o['stacks'])}")
-                        x("UPDATE hosts SET status='deleting' WHERE name=?", (h["name"],))
-                    jid = new_job(dict(me, tenant=h["tenant"]), "host-delete", h["name"])
-                    run_job(jid, job_delete_host, kit, me, h, verify_empty)
+                        jid = start_host_deletion(kit, me, h, verify_empty)
                     return 202, {"job": jid, "status_url": f"{PREFIX}/jobs/{jid}"}
         # stacks
         if p[:1] == ["stacks"]:
@@ -1232,9 +1311,15 @@ def main(argv=None):
                     help="directory of container-flavors.json and container-images.json")
     ap.add_argument("--cache-dir", default=env("VDC_CONTAINERS_CACHE", ""),
                     help="optional directory of Alpine package bundles and Docker image archives")
+    ap.add_argument("--idle-seconds", type=int, default=env("VDC_CONTAINERS_IDLE_SECONDS", "900"),
+                    help="minimum empty time before automatic scale-down (0 disables it)")
+    ap.add_argument("--scale-down-interval", type=int, default=env("VDC_CONTAINERS_SCALE_DOWN_INTERVAL", "60"),
+                    help="seconds between automatic scale-down checks")
     ap.add_argument("--check", action="store_true", help="check the API and the SSH key, then exit")
     ap.add_argument("--quiet", action="store_true", help="no request log")
     a = ap.parse_args(argv)
+    if a.idle_seconds < 0 or a.scale_down_interval < 1:
+        ap.error("--idle-seconds must be nonnegative and --scale-down-interval must be positive")
     try:
         Conf.catalog = load_catalog(a.catalog_dir) if a.catalog_dir else None
     except (OSError, ValueError) as e:
@@ -1247,6 +1332,10 @@ def main(argv=None):
     lo, _, hi = a.host_ports.partition("-")
     Conf.host_ports = (int(lo), int(hi or lo))
     Conf.ssh = shlex.split(env("VDC_CONTAINERS_SSH", "ssh"))
+    Conf.idle_seconds, Conf.scale_down_interval = a.idle_seconds, a.scale_down_interval
+    provider_user = env("VDC_CONTAINERS_PROVIDER_USER")
+    provider_password = env("VDC_CONTAINERS_PROVIDER_PASSWORD")
+    Conf.auto_scale_down = bool(a.idle_seconds and provider_user and provider_password)
     pub = ensure_key()
     if a.check:
         try:
@@ -1262,10 +1351,22 @@ def main(argv=None):
     srv.quiet = a.quiet
     print(f"vdc-containers on http://{a.bind}:{a.port}{PREFIX}  ->  API {Conf.api}; hosts: {Conf.host_flavor} "
           f"{Conf.host_image}, at most {Conf.max_hosts} per tenant; state {Conf.state}", flush=True)
+    stop = threading.Event()
+    if Conf.auto_scale_down:
+        print(f"automatic scale-down: empty for {Conf.idle_seconds} s, checked every {Conf.scale_down_interval} s",
+              flush=True)
+        threading.Thread(target=watch_idle_hosts, args=(stop, provider_user, provider_password),
+                         name="idle-host-scale-down", daemon=True).start()
+    elif a.idle_seconds:
+        print("automatic scale-down disabled: set VDC_CONTAINERS_PROVIDER_USER and VDC_CONTAINERS_PROVIDER_PASSWORD",
+              file=sys.stderr, flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        stop.set()
+        srv.server_close()
     return 0
 
 

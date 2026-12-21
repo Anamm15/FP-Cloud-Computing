@@ -20,14 +20,14 @@ What the loop does, for every spoke the hub reports NotReady (3 missed heartbeat
               points at the hub or the underlay, and rebuilding would only make it worse
   4. record   write an incident (STATE_DIR/incidents/ID/) with every guest on the spoke: tenant,
               flavor, image, address, campus ports, floating IP, containers on container hosts
-  5. rebuild  per tenant, as its recovery.yaml entry says:
+  5. rebuild  by default, or as overridden for a tenant in recovery.yaml:
                 vms: rebuild   delete the lost registration (provider), write an IaC manifest of
                                the VMs with the same name, flavor, image, address, campus ports
                                and floating IP, and apply it with vdc.py as the tenant
                 vms: manifest  same delete, then apply the tenant's own tenant.yaml with vdc.py
-                vms: wait      (default) only report; the tenant's guests wait for the spoke
-                containers: rebuild   delete the containers and stacks of a lost container host and
-                               the host itself (CaaS), then run the plain containers again as the tenant;
+                vms: wait      only report; the tenant's guests wait for the spoke
+                containers: rebuild   release recoverable container hosts and their containers (CaaS),
+                               then run the plain containers again as the tenant;
                                PaaS apps (paas-*) are brought back by an `after:` command
                 after: [...]   commands run as the tenant afterwards: Ansible, restore a backup,
                                `controller.py apply -f apps.yml` for PaaS apps
@@ -58,6 +58,7 @@ from vdc_api import ApiError, Vdc  # noqa: E402
 
 ADDON = "/addon/containers"
 PAAS_PREFIX = "paas-"
+DEFAULT_POLICY = dict(vms="rebuild", containers="rebuild", manifest=None, credentials=None, after=())
 
 
 # ---------------------------------------------------------------- settings
@@ -81,16 +82,14 @@ def load_config(path):
         out["hubctl"] = shlex.split(out["hubctl"])
     for name, t in (cfg.get("tenants") or {}).items():
         t = t or {}
-        vms = t.get("vms", "wait")
-        containers = t.get("containers", "wait")
+        vms = t.get("vms", DEFAULT_POLICY["vms"])
+        containers = t.get("containers", DEFAULT_POLICY["containers"])
         if vms not in ("rebuild", "manifest", "wait"):
             sys.exit(f"tenant {name}: vms must be rebuild, manifest or wait")
         if containers not in ("rebuild", "wait"):
             sys.exit(f"tenant {name}: containers must be rebuild or wait")
         if vms == "manifest" and not t.get("manifest"):
             sys.exit(f"tenant {name}: vms: manifest needs manifest: PATH")
-        if (vms != "wait" or containers != "wait" or t.get("after")) and not t.get("credentials"):
-            sys.exit(f"tenant {name}: credentials: PATH (VDC_USER=, VDC_PASS=) is needed to rebuild")
         out["tenants"][name] = dict(
             vms=vms, containers=containers,
             manifest=str((base / Path(t["manifest"]).expanduser()).resolve()) if t.get("manifest") else None,
@@ -113,7 +112,7 @@ def tenant_env(path):
         k, v = line.split("=", 1)
         env[k.strip().removeprefix("export ").strip()] = v.strip().strip("'\"")
     if not env.get("VDC_USER") or not env.get("VDC_PASS"):
-        raise SystemExit(f"{p}: needs VDC_USER= and VDC_PASS=")
+        raise ApiError(f"{p}: needs VDC_USER= and VDC_PASS=")
     return env
 
 
@@ -159,14 +158,14 @@ class Clouds:
 
     def __init__(self, cfg, provider=None):
         self.cfg = cfg
-        self.p = provider or Vdc()
+        self.p = provider or Vdc(token="")
         self._tenants = {}
         self.since = time.monotonic()
 
     def fresh(self):
         if time.monotonic() - self.since > self.RELOGIN:
-            self.p = Vdc(api=self.p.api)
-            self._tenants = {}
+            self.p = Vdc(api=self.p.api, token="")
+            self._tenants.clear()
             self.since = time.monotonic()
 
     # ---- Cloud API, as the provider
@@ -208,8 +207,6 @@ class Clouds:
         raise ApiError(f"CaaS job {reply['job']} still pending after {timeout}s")
 
     def hosts(self):
-        if not self.cfg["portal"]:
-            return []
         try:
             return self.caas(self.p.s, "GET", "/hosts")
         except (ApiError, requests.RequestException) as e:
@@ -218,18 +215,31 @@ class Clouds:
     def containers(self):
         return self.caas(self.p.s, "GET", "") if self.cfg["portal"] else []
 
-    # ---- a tenant, logged in with its own account
-    def tenant(self, name):
-        if name not in self._tenants:
-            env = tenant_env(self.cfg["tenants"][name]["credentials"])
-            self._tenants[name] = (Vdc(api=self.p.api, user=env["VDC_USER"], password=env["VDC_PASS"]), env)
-        return self._tenants[name]
+    # ---- a temporary tenant session, or a legacy explicitly configured account
+    def tenant(self, name, credentials):
+        try:
+            self.fresh()
+            if name in self._tenants:
+                return self._tenants[name]
+            if credentials:
+                env = tenant_env(credentials)
+                api = Vdc(api=self.p.api, user=env["VDC_USER"], password=env["VDC_PASS"])
+            else:
+                reply = self.p.call("POST", f"/provider/tenants/{name}/recovery-token")
+                token = reply["access_token"]
+                api, env = Vdc(api=self.p.api, token=token), {"VDC_TOKEN": token}
+        except (OSError, SystemExit) as e:
+            raise ApiError(f"{name}: {e}") from e
+        self._tenants[name] = (api, env)
+        return api, env
 
 
 # ---------------------------------------------------------------- what is on a node
 def victims_of(clouds, node):
     """every guest the registry places on NODE, with what clients use to reach it"""
     vms = [v for v in clouds.vms() if v.get("node") == node]
+    if not vms:
+        return []
     ports = clouds.ports()
     hosts = clouds.hosts()
     host_names = {h["name"] for h in hosts}
@@ -281,6 +291,16 @@ def container_spec(c):
     return body
 
 
+def container_hold(host, policy):
+    if policy["containers"] == "wait":
+        return "containers: wait"
+    if host["stacks"]:
+        return "Compose stacks need manual recovery"
+    if not policy["after"] and any(c["name"].startswith(PAAS_PREFIX) for c in host["containers"]):
+        return "PaaS recovery needs an after hook"
+    return None
+
+
 # ---------------------------------------------------------------- the steps
 class Failover:
     def __init__(self, cfg, clouds, dry_run=False):
@@ -293,8 +313,7 @@ class Failover:
             save_json(self.nodes_file, self.state)
 
     def policy(self, tenant):
-        return self.cfg["tenants"].get(tenant) or dict(vms="wait", containers="wait", after=[], credentials=None,
-                                                       manifest=None)
+        return self.cfg["tenants"].get(tenant, DEFAULT_POLICY)
 
     # ---- one round of the loop
     def step(self):
@@ -341,6 +360,19 @@ class Failover:
     def evacuate(self, node, down_since=None):
         started = now()
         victims = victims_of(self.c, node)
+        by_tenant = {}
+        for victim in victims:
+            by_tenant.setdefault(victim["tenant"], []).append(victim)
+        plans = []
+        for tenant, guests in sorted(by_tenant.items()):
+            pol = self.policy(tenant)
+            needs_session = pol["after"] or any(
+                container_hold(guest, pol) is None if guest["container_host"] else pol["vms"] != "wait"
+                for guest in guests)
+            # A failed token request must leave the registrations intact so the watch can retry.
+            if needs_session and not self.dry:
+                self.c.tenant(tenant, pol["credentials"])
+            plans.append((tenant, guests, pol))
         iid = f"{datetime.fromtimestamp(started, timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{node}"
         idir = self.cfg["state"] / "incidents" / iid
         incident = dict(id=iid, node=node, down_since=down_since, started=started, victims=victims, actions=[],
@@ -356,11 +388,9 @@ class Failover:
 
         if not self.dry:
             save_json(idir / "incident.json", incident)
-        for tenant in sorted({v["tenant"] for v in victims}):
-            mine = [v for v in victims if v["tenant"] == tenant]
-            pol = self.policy(tenant)
+        for tenant, guests, pol in plans:
             try:
-                self.rebuild_tenant(tenant, mine, pol, idir, note)
+                self.rebuild_tenant(tenant, guests, pol, idir, note)
             except (ApiError, requests.RequestException, subprocess.CalledProcessError, OSError) as e:
                 note(tenant, "rebuild", "failed", f"{e} - finish by hand (runbook 5), then rerun the step")
         incident["finished"] = now()
@@ -377,35 +407,30 @@ class Failover:
         hosts = [v for v in vms if v["container_host"]]
         if pol["vms"] == "wait" and pol["containers"] == "wait" and not pol["after"]:
             note(tenant, "policy wait", "skipped",
-                 f"{len(vms)} guest(s) stay registered on the lost spoke until it returns "
-                 f"(add the tenant to recovery.yaml to rebuild them)")
+                 f"{len(vms)} guest(s) stay registered on the lost spoke until it returns")
             return
-        env = None if self.dry else self.c.tenant(tenant)[1]
 
         # 1. container hosts: let CaaS forget what ran there, keep the specs to run them again
         rerun = []
-        if hosts and pol["containers"] == "rebuild":
-            for h in hosts:
-                for st in h.get("stacks") or []:
-                    if not self.dry:
-                        self.c.caas_job(self.c.p.s, "DELETE", f"/stacks/{st}", params={"tenant": tenant})
-                    note(tenant, f"forget stack {st} (was on {h['name']})", "ok", "stacks are not run again: redeploy it")
-                for c in h["containers"]:
-                    if not self.dry:
-                        self.c.caas_job(self.c.p.s, "DELETE", f"/{c['name']}", params={"tenant": tenant})
-                    note(tenant, f"forget container {c['name']} (was on {h['name']})")
-                    if not c["name"].startswith(PAAS_PREFIX):
-                        rerun.append(c)
+        for h in hosts:
+            if reason := container_hold(h, pol):
+                note(tenant, f"container host {h['name']}", "skipped", reason)
+                continue
+            for c in h["containers"]:
                 if not self.dry:
-                    self.c.caas_job(self.c.p.s, "DELETE", f"/hosts/{h['name']}", params={"tenant": tenant})
-                    if h["name"] in {v["name"] for v in self.c.vms()}:    # not a CaaS host: drop the VM itself
-                        self.c.delete_vm(h["name"])
-                note(tenant, f"remove container host {h['name']}")
-        elif hosts:
-            note(tenant, f"container host(s) {', '.join(h['name'] for h in hosts)}", "skipped", "containers: wait")
+                    self.c.caas_job(self.c.p.s, "DELETE", f"/{c['name']}", params={"tenant": tenant})
+                note(tenant, f"forget container {c['name']} (was on {h['name']})")
+                if not c["name"].startswith(PAAS_PREFIX):
+                    rerun.append(c)
+            if not self.dry:
+                self.c.caas_job(self.c.p.s, "DELETE", f"/hosts/{h['name']}", params={"tenant": tenant})
+                if h["name"] in {v["name"] for v in self.c.vms()}:    # not a CaaS host: drop the VM itself
+                    self.c.delete_vm(h["name"])
+            note(tenant, f"remove container host {h['name']}")
 
         # 2. plain VMs: free the name and address, then let the IaC file create them again
         if plain and pol["vms"] != "wait":
+            env = None if self.dry else self.c.tenant(tenant, pol["credentials"])[1]
             for v in plain:
                 if not self.dry:
                     self.c.delete_vm(v["name"])
@@ -427,24 +452,30 @@ class Failover:
         # 3. plain containers again (CaaS adds a container host when it needs one)
         for c in rerun:
             if not self.dry:
-                session = self.c.tenant(tenant)[0].s
-                self.c.caas_job(session, "POST", "", container_spec(c))
+                api, _ = self.c.tenant(tenant, pol["credentials"])
+                self.c.caas_job(api.s, "POST", "", container_spec(c))
             note(tenant, f"run container {c['name']} again ({c['image']})")
 
         # 4. the tenant's own steps: configuration, data, PaaS apps
         for cmd in pol["after"]:
+            env = None if self.dry else self.c.tenant(tenant, pol["credentials"])[1]
             self.run(tenant, env, cmd, note, cmd if isinstance(cmd, str) else " ".join(cmd), shell=isinstance(cmd, str))
 
     def run(self, tenant, env, cmd, note, label, shell=False):
         if self.dry:
             note(tenant, label, "planned")
             return
-        e = dict(os.environ, **env, VDC_API=self.c.p.api)
+        e = os.environ.copy()
+        for key in ("VDC_USER", "VDC_PASS", "VDC_TOKEN", "PAAS_TENANT_TOKEN"):
+            e.pop(key, None)
+        e.update(env, VDC_API=self.c.p.api, RECOVERY_TENANT=tenant)
         if self.cfg["portal"]:
             e["VDC_PORTAL"] = self.cfg["portal"]
-        e.update(RECOVERY_TENANT=tenant)
         r = subprocess.run(cmd, shell=shell, env=e, capture_output=True, text=True)
-        lines = (r.stdout + r.stderr).strip().splitlines()
+        output = r.stdout + r.stderr
+        if token := env.get("VDC_TOKEN"):
+            output = output.replace(token, "[redacted]")
+        lines = output.strip().splitlines()
         tail = [x.strip() for x in lines if x.strip().startswith("! ")] + lines[-3:]
         if r.returncode != 0:
             note(tenant, label, "failed", " | ".join(tail))
@@ -512,7 +543,8 @@ class Failover:
             if n["status"] != "Ready" and n["name"] != "hub":
                 for v in victims_of(self.c, n["name"]):
                     pol = self.policy(v["tenant"])
-                    how = (f"containers: {pol['containers']}" if v["container_host"] else f"vms: {pol['vms']}")
+                    how = (container_hold(v, pol) or "containers: rebuild"
+                           if v["container_host"] else f"vms: {pol['vms']}")
                     print(f"{'':10} - {v['name']:14} {v['tenant']:12} {v.get('ip') or '-':15} {how}")
 
 
@@ -537,7 +569,8 @@ def main(argv=None):
         f.status()
     elif a.command == "watch":
         log(f"watching: grace {cfg['grace']}s, every {cfg['interval']}s, "
-            f"{len(cfg['tenants'])} tenant(s) with a recovery policy" + (", dry run" if a.dry_run else ""))
+            f"automatic recovery with {len(cfg['tenants'])} tenant override(s)"
+            + (", dry run" if a.dry_run else ""))
         while True:
             f.step()
             if a.once:

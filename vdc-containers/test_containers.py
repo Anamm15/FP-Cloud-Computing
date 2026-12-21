@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -145,6 +146,11 @@ class KitHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def route(self):
+        if self.path == "/auth/token" and self.command == "POST":
+            form = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            if form == {"username": ["admin"], "password": ["scale-down-pass"]}:
+                return self.ans(200, {"role": "provider", "access_token": "tok-p"})
+            return self.ans(401, {"detail": "wrong username or password"})
         me = KIT.users.get(self.headers.get("Authorization", "")[7:])
         if not me:
             return self.ans(401, {"detail": "Not authenticated"})
@@ -154,6 +160,9 @@ class KitHandler(BaseHTTPRequestHandler):
         KIT.calls.append((me["username"], m, p, b))
         if p == "/auth/me":
             return self.ans(200, me)
+        if m == "GET" and p.startswith("/provider/vms?tenant=") and me["role"] == "provider":
+            tenant = urllib.parse.parse_qs(urllib.parse.urlsplit(p).query)["tenant"][0]
+            return self.ans(200, [vm for vm in KIT.vms.values() if vm["tenant"] == tenant])
         if p.startswith("/tenant/") and me["role"] != "consumer":
             return self.ans(403, {"detail": "consumers only"})
         if p == "/tenant/me":
@@ -584,6 +593,69 @@ class ContainerService(unittest.TestCase):
         self.assertIn(f"DELETE /tenant/vms/{name}/verified", failed["error"])
         self.assertIn(name, KIT.vms)
         self.assertEqual(self.call("GET", f"/hosts/{name}")[1]["status"], "error")
+
+    def test_19_automatic_scale_down_waits_and_checks_local_and_cloud_inventory(self):
+        for host in self.call("GET", "/hosts")[1]:
+            self.wait(self.call("DELETE", f"/hosts/{host['name']}"))
+        for _ in range(2):
+            self.wait(self.call("POST", "/hosts", {}))
+        empty, occupied = self.call("GET", "/hosts")[1]
+        name, ip = empty["name"], empty["ip"]
+        self.wait(self.call("POST", "", {"name": "kept-service", "image": "nginx:alpine", "host": occupied["name"]}))
+        self.assertEqual(self.call("POST", "/kept-service/stop")[0], 200)
+
+        def scan():
+            vc.scale_down_once("admin", "scale-down-pass")
+
+        def age():
+            vc.x("UPDATE hosts SET empty_since=? WHERE name=?", (time.time() - vc.Conf.idle_seconds - 1, name))
+
+        def after_scan(ok):
+            prior = {j["id"] for j in self.call("GET", "/jobs")[1]}
+            scan()
+            job = next(j for j in self.call("GET", "/jobs")[1] if j["target"] == name
+                       and j["kind"] == "host-delete" and j["id"] not in prior)
+            return self.wait((202, {"job": job["id"]}), ok=ok)
+
+        scan()
+        self.assertIsNotNone(vc.one_host(name)["empty_since"])
+        self.assertIsNone(vc.one_host(occupied["name"])["empty_since"])
+        self.assertIn(name, KIT.vms)
+        age()
+        with vc.tenant_lock(empty["tenant"]):
+            scan()
+        self.assertEqual(vc.one_host(name)["status"], "ready")
+
+        state_file = os.path.join(HOSTS, ip + ".json")
+        state = host_state(ip)
+        with open(state_file, "w") as f:
+            json.dump(dict(state, volumes=["tenant-data"]), f)
+        self.assertIn("still has Docker containers or volumes", after_scan(ok=False)["error"])
+        self.assertIn(name, KIT.vms)
+        self.assertIsNone(vc.one_host(name)["empty_since"])
+        with open(state_file, "w") as f:
+            json.dump(state, f)
+
+        age()
+        KIT.vms[name]["ip"] = "10.199.20.250"
+        self.assertIn("does not match", after_scan(ok=False)["error"])
+        self.assertIn(name, KIT.vms)
+        KIT.vms[name]["ip"] = ip
+
+        age()
+        self.wait(self.call("POST", "", {"name": "transient", "image": "nginx:alpine", "host": name}))
+        self.wait(self.call("DELETE", "/transient"))
+        scan()
+        self.assertIn(name, KIT.vms)
+        self.assertGreater(vc.one_host(name)["empty_since"], time.time() - vc.Conf.idle_seconds)
+
+        age()
+        self.assertEqual(after_scan(ok=True)["state"], "finished")
+        self.assertIsNone(vc.one_host(name))
+        self.assertNotIn(name, KIT.vms)
+        self.assertIn(occupied["name"], KIT.vms)
+        self.assertTrue(any(method == "DELETE" and path == f"/provider/vms/{name}/verified"
+                            for _, method, path, _ in KIT.calls))
 
 
 class LifecycleUsageTest(unittest.TestCase):

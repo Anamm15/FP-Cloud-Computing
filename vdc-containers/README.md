@@ -42,6 +42,8 @@ key exists.
 | `--reserve-mb` | `256` | memory of each host kept for the host itself |
 | `--host-ports` | `20000-20999` | ports on a host for the containers' published ports |
 | `--state` | `./state` | database, SSH key, known hosts |
+| `--idle-seconds` | `900` | minimum idle time for automatic host scale-down, or `0` to disable |
+| `--scale-down-interval` | `60` | seconds between idle host scans |
 
 The same settings can come from the environment: `VDC_CONTAINERS_PORT`, `_IMAGE`, `_FLAVOR`,
 `_MAX_HOSTS`, `_RESERVE_MB`, `_HOST_PORTS`, `_STATE`. To keep it running, start it from a systemd
@@ -124,9 +126,8 @@ minus `--reserve-mb`, minus what the other containers and stacks reserve). If no
 the tenant has fewer than `--max-hosts` hosts, the add-on creates a new one: it adds its SSH key
 to the tenant (`POST /tenant/keys`, shown as `vdc-containers` in the tenant's keys), creates the
 VM (`POST /tenant/vms`), waits for SSH, and runs `host-setup.sh`. The first container of a tenant
-therefore takes a few minutes; the job log shows each step. Hosts stay when their containers are
-gone, so the next container starts at once; delete an empty host with
-`DELETE /addon/containers/hosts/{name}`.
+therefore takes a few minutes. After the last workload leaves, an idle host can be reused
+while its scale-down grace period runs.
 
 Set `"host": "<container-host-name>"` on a container creation request to select a specific
 ready host in the caller's tenant. The job fails if that host is unavailable or lacks free
@@ -162,10 +163,11 @@ To remove a host, first delete or move its containers and stacks, then
 refuses while anything runs on it. A host that ended in `error` (its setup failed) can be
 deleted the same way.
 
-For routine scale-down, use the [verified procedure](../provider/runbook.md#3-scale-down-an-empty-container-host).
-The `verify_empty=true` deletion option requires a ready host. It checks for any Docker
-containers or volumes before requesting verified VM deletion. CaaS removes the host record
-after the node confirms the libvirt domain and guest disks are gone and the Cloud job finishes.
+Set `VDC_CONTAINERS_PROVIDER_USER` and `VDC_CONTAINERS_PROVIDER_PASSWORD` when starting the add-on
+to enable automatic scale-down across tenants. The add-on reclaims ready hosts that stay empty
+for 15 minutes by default, including hosts added ahead of time. The `verify_empty=true` endpoint
+offers the same Docker and verified VM deletion checks for on-demand use. The settings also accept
+`VDC_CONTAINERS_IDLE_SECONDS` and `VDC_CONTAINERS_SCALE_DOWN_INTERVAL`. [Provider runbook](../provider/runbook.md#3-scale-down-an-empty-container-host)
 
 | To change | How |
 |---|---|

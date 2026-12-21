@@ -14,7 +14,7 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlmodel import Session, select
 
 from . import config
-from .db import Tenant, User, get_session, now
+from .db import Tenant, User, get_session, now, utc
 
 oauth2 = OAuth2PasswordBearer(tokenUrl="/auth/token")
 
@@ -42,6 +42,13 @@ def make_token(user: User, tenant: str | None) -> str:
     return jwt.encode(claims, config.JWT_SECRET, algorithm="HS256")
 
 
+def make_recovery_token(tenant: Tenant) -> str:
+    claims = dict(sub=f"recovery:{tenant.name}", role="consumer", tenant=tenant.name,
+                  recovery_tenant_id=tenant.id, tenant_created=utc(tenant.created).isoformat(),
+                  exp=now() + timedelta(hours=1))
+    return jwt.encode(claims, config.JWT_SECRET, algorithm="HS256")
+
+
 class Caller:
     """the authenticated caller, as the routes see it"""
     def __init__(self, user: User, tenant: Tenant | None):
@@ -60,6 +67,13 @@ def current_caller(token: str = Depends(oauth2), s: Session = Depends(get_sessio
         claims = jwt.decode(token, config.JWT_SECRET, algorithms=["HS256"])
     except jwt.PyJWTError:
         raise bad
+    if "recovery_tenant_id" in claims:
+        tenant = s.get(Tenant, claims["recovery_tenant_id"])
+        if tenant is None or utc(tenant.created).isoformat() != claims.get("tenant_created"):
+            raise bad
+        user = User(username=f"recovery:{tenant.name}", role="consumer",
+                    tenant_id=tenant.id, created=tenant.created, password_hash="")
+        return Caller(user, tenant)
     user = s.exec(select(User).where(User.username == claims.get("sub"))).first()
     if user is None or user.role != claims.get("role"):        # deleted or changed since login
         raise bad

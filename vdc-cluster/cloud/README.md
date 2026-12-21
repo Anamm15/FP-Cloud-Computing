@@ -117,6 +117,7 @@ they may use, what it costs, and what happened.
 | `POST /tenant/placement/preview` | Provisioning | would a VM fit now, and by which rule (no node names) |
 | `GET /provider/tenants` · `POST` | Business support | all tenants; onboard one |
 | `GET/PATCH/DELETE /provider/tenants/{name}` | Business support | one tenant; off-board (refused while it has VMs) |
+| `POST /provider/tenants/{name}/recovery-token` | Business support | issue an audited, one-hour consumer token scoped to one tenant for spoke recovery |
 | `PUT /provider/tenants/{name}/quota` | Business support | contract management |
 | `GET /provider/users` · `POST` · `DELETE /{u}` | Business support | every account: providers, auditors, tenant users |
 | `GET /provider/unmanaged` · `POST /provider/import` | Business support | what exists only on the hub (made with hubctl); adopt it |

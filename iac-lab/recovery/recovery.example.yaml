@@ -1,6 +1,6 @@
 # recovery.yaml - how failover.py brings back the guests of a lost spoke.
 # Copy it: cp iac-lab/recovery/recovery.example.yaml iac-lab/recovery/recovery.yaml
-# (recovery.yaml and state/ are not committed: they name credential files and hold incidents).
+# recovery.yaml stores local settings. state/ holds incident records.
 
 grace_seconds: 300        # NotReady this long = lost. A Wi-Fi drop or a reboot comes back sooner.
 interval_seconds: 15      # how often the hub's node list is read (fencing happens within one round)
@@ -10,25 +10,16 @@ portal: http://127.0.0.1:8080   # portal with the containers add-on (container h
 hubctl: ./vdc-cluster/cluster.sh hubctl   # run from the repo root; sudo -n is added when not root
 state_dir: state          # nodes.json, incidents/, failover.log (next to this file)
 
-tenants:                  # a tenant that is not listed keeps the default: vms: wait, containers: wait
-  tenant-a:
-    # a file only you can read (chmod 600), outside the repository:
-    #   VDC_USER=tenant-a-admin
-    #   VDC_PASS=...
-    credentials: ~/.config/vdc/tenant-a.env
-    vms: rebuild          # rebuild: same name, flavor, image, address, campus ports, floating IP
-    containers: rebuild   # forget the lost container host, run its plain containers again
-    after:                # run as the tenant, from the repo root, after the rebuild
-      - iac-lab/.venv/bin/python iac-lab/inventory.py iac-lab/ex2-web-server/hosts.yml
-      - cd iac-lab/ex2-web-server && ../.venv/bin/ansible-playbook -i hosts.yml site.yml
-
-  tenant-paas:
-    credentials: ~/.config/vdc/tenant-paas.env
-    vms: manifest         # apply the tenant's own IaC file instead of the generated one
-    manifest: ../paas/tenant.yaml
-    containers: rebuild
-    after:
-      # PaaS apps: the router and the replicas come back from the app manifest
-      - iac-lab/paas/.venv/bin/python iac-lab/paas/controller.py apply -f iac-lab/paas/apps.yml
-      # data of PaaS storage: restore the latest backup (the old disk stays on the lost spoke)
-      # - ./deploy/restore.sh latest
+tenants: {}               # defaults for every tenant: vms: rebuild, containers: rebuild
+# Replace the empty map with overrides only when needed.
+# tenants:
+#   tenant-a:
+#     after:              # run as the tenant, from the repo root, after the rebuild
+#       - iac-lab/.venv/bin/python iac-lab/inventory.py iac-lab/ex2-web-server/hosts.yml
+#       - cd iac-lab/ex2-web-server && ../.venv/bin/ansible-playbook -i hosts.yml site.yml
+#
+#   tenant-paas:
+#     vms: manifest       # apply the tenant's IaC file
+#     manifest: ../paas/tenant.yaml
+#     after:
+#       - iac-lab/paas/.venv/bin/python iac-lab/paas/controller.py apply -f iac-lab/paas/apps.yml

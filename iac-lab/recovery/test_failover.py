@@ -43,6 +43,7 @@ class Cloud:
         self.containers = {}     # (tenant, name) -> spec dict with host
         self.stacks = {}         # (tenant, name) -> host
         self.calls = []
+        self.recovery_available = True
         self.next_port = 47100
         self.place_on = "hv103"  # where new VMs go
 
@@ -112,7 +113,16 @@ class Handler(BaseHTTPRequestHandler):
             c.calls.append((m, p, tok))
             if p == "/auth/token":
                 return self.reply(200, dict(access_token=self.body()["username"]))
-            tenant = None if tok == "admin" else tok.removesuffix("-admin")
+            tenant = None if tok == "admin" else tok.removesuffix("-admin").removeprefix("recovery:")
+            if p.startswith("/provider/") and tok != "admin":
+                return self.reply(403, dict(detail="providers only"))
+            if p.startswith("/tenant/") and (not tok or not tenant):
+                return self.reply(403, dict(detail="consumers only"))
+            if p.startswith("/provider/tenants/") and p.endswith("/recovery-token") and m == "POST":
+                if not c.recovery_available:
+                    return self.reply(503, dict(detail="recovery token temporarily unavailable"))
+                name = p.split("/")[3]
+                return self.reply(200, dict(access_token=f"recovery:{name}"))
             # ---------------- jobs
             if p.endswith("/jobs/j1"):
                 return self.reply(200, dict(state="finished", kind="x", target="y"))
@@ -211,10 +221,6 @@ class FailoverTest(unittest.TestCase):
         CLOUD = Cloud()
         self.c = CLOUD
         self.tmp = Path(tempfile.mkdtemp())
-        for t in ("tenant-a", "tenant-b"):
-            f = self.tmp / f"{t}.env"
-            f.write_text(f"VDC_USER={t}-admin\nVDC_PASS=secret\n")
-            f.chmod(stat.S_IRUSR | stat.S_IWUSR)
         self.hublog = self.tmp / "hubctl.log"
         hub = self.tmp / "hubctl"
         hub.write_text(f"#!/bin/sh\necho \"$@\" >> {self.hublog}\n")
@@ -235,7 +241,7 @@ class FailoverTest(unittest.TestCase):
         self.c.containers[("tenant-a", "paas-demo-1")] = dict(host="ctr-a1", image="nginx:alpine",
                                                              flavor=None, cpus=0.25, mem_mb=128, command=[],
                                                              env={}, expose="internal", ports=[])
-        # tenant-b has no recovery policy: its guest must be left alone
+        # tenant-b can be opted out even though automatic rebuild is the default
         self.c.vm("b1", "tenant-b", "hv102", "10.199.30.10")
 
     def tearDown(self):
@@ -244,9 +250,9 @@ class FailoverTest(unittest.TestCase):
     def config(self, **over):
         cfg = dict(grace_seconds=60, interval_seconds=1, portal=self.url, hubctl=[str(self.tmp / "hubctl")],
                    state_dir=str(self.tmp / "state"),
-                   tenants={"tenant-a": dict(credentials=str(self.tmp / "tenant-a.env"), vms="rebuild",
-                                             containers="rebuild",
-                                             after=["echo after $RECOVERY_TENANT $VDC_USER"])})
+                   tenants={"tenant-a": dict(after=['test -n "$VDC_TOKEN" && test -z "$VDC_PASS" '
+                                                     '&& test -z "$VDC_USER" && echo "after $RECOVERY_TENANT"']),
+                            "tenant-b": dict(vms="wait", containers="wait")})
         cfg.update(over)
         path = self.tmp / "recovery.yaml"
         path.write_text(yaml.safe_dump(cfg))
@@ -283,10 +289,11 @@ class FailoverTest(unittest.TestCase):
         self.assertIn(("tenant-a", "web"), self.c.containers)
         self.assertNotIn(("tenant-a", "paas-demo-1"), self.c.containers)
         self.assertEqual(self.c.vms[self.c.containers[("tenant-a", "web")]["host"]]["node"], "hv103")
-        # tenant-b has no policy: its guest waits for the spoke
+        # tenant-b explicitly waits for the spoke
         self.assertEqual(self.c.vms["b1"]["node"], "hv102")
         self.assertIn("policy wait", out)
-        self.assertIn("after tenant-a tenant-a-admin", out)
+        self.assertIn("after tenant-a", out)
+        self.assertIn(("POST", "/addon/containers", "recovery:tenant-a"), self.c.calls)
         # the incident and the generated IaC file
         st = json.loads((cfg["state"] / "nodes.json").read_text())
         iid = st["hv102"]["evacuated"]
@@ -302,7 +309,8 @@ class FailoverTest(unittest.TestCase):
         # the spoke comes back: the stale copies of the rebuilt guests are stopped, not b1
         self.c.nodes["hv102"] = "Ready"
         self.c.vms["b1"]["node"] = "hv102"
-        with mock.patch.object(failover, "now", lambda: clock[0] + 60):
+        with mock.patch.object(failover, "now", lambda: clock[0] + 60), \
+                mock.patch.object(failover.os, "geteuid", return_value=0):
             self.quiet(f.step)
         fenced = self.hublog.read_text()
         self.assertIn("exec hv102 virsh destroy web1", fenced)
@@ -368,8 +376,11 @@ class FailoverTest(unittest.TestCase):
         man.write_text(yaml.safe_dump({"vms": [dict(name="web1", flavor="lab-micro", image="alpine-322",
                                                     ip="10.199.20.30", ports=[dict(port=80, campus_port=47010)]),
                                                dict(name="db1", flavor="lab-micro", image="alpine-322")]}))
-        cfg = self.config(tenants={"tenant-a": dict(credentials=str(self.tmp / "tenant-a.env"), vms="manifest",
-                                                     manifest=str(man))})
+        credentials = self.tmp / "tenant-a.env"
+        credentials.write_text("VDC_USER=tenant-a-admin\nVDC_PASS=secret\n")
+        credentials.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        cfg = self.config(tenants={"tenant-a": dict(credentials=str(credentials), vms="manifest",
+                                                     manifest=str(man), containers="wait")})
         self.c.nodes["hv102"] = "NotReady"
         # vdc.py sees the lost VM and leaves it alone
         import subprocess
@@ -381,7 +392,8 @@ class FailoverTest(unittest.TestCase):
         self.quiet(self.make(cfg).evacuate, "hv102")
         self.assertEqual((self.c.vms["web1"]["node"], self.c.vms["web1"]["ip"]), ("hv103", "10.199.20.30"))
         self.assertEqual(self.c.vms["db1"]["node"], "hv101")
-        self.assertIn("ctr-a1", self.c.hosts)                        # containers: wait (default)
+        self.assertIn("ctr-a1", self.c.hosts)
+        self.assertIn(("POST", "/tenant/vms", "tenant-a-admin"), self.c.calls)
 
     def test_vdc_adds_a_missing_port_to_a_running_vm(self):
         man = self.tmp / "tenant.yaml"
@@ -419,9 +431,41 @@ class FailoverTest(unittest.TestCase):
         self.assertFalse([c for c in self.c.calls if c[0] == "DELETE"])
         self.assertFalse(f.state["hv102"].get("evacuated"))
 
-    def test_config_needs_credentials(self):
-        with self.assertRaises(SystemExit):
-            self.config(tenants={"tenant-a": dict(vms="rebuild")})
+    def test_unlisted_tenants_recover_with_no_credentials_files(self):
+        f = self.make(self.config(tenants={}))
+        self.c.nodes["hv102"] = "NotReady"
+        del self.c.containers[("tenant-a", "paas-demo-1")]
+        self.quiet(f.evacuate, "hv102")
+        for tenant, vm in [("tenant-a", "web1"), ("tenant-b", "b1")]:
+            self.assertEqual(self.c.vms[vm]["node"], "hv103")
+            self.assertIn(("POST", f"/provider/tenants/{tenant}/recovery-token", "admin"), self.c.calls)
+            self.assertIn(("POST", "/tenant/vms", f"recovery:{tenant}"), self.c.calls)
+        self.assertIn(("POST", "/addon/containers", "recovery:tenant-a"), self.c.calls)
+
+    def test_temporary_token_failure_retries_without_releasing_guests(self):
+        f = self.make(self.config(grace_seconds=0, tenants={}))
+        self.c.nodes["hv102"] = "NotReady"
+        self.c.recovery_available = False
+        _, out = self.quiet(f.step)
+        self.assertIn("trying again next round", out)
+        self.assertFalse([c for c in self.c.calls if c[0] == "DELETE"])
+        self.assertFalse(f.state["hv102"].get("evacuated"))
+        self.c.recovery_available = True
+        self.quiet(f.step)
+        self.assertEqual(self.c.vms["b1"]["node"], "hv103")
+
+    def test_default_policy_keeps_container_hosts_with_unrecoverable_workloads(self):
+        f = self.make(self.config(tenants={}))
+        self.c.nodes["hv102"] = "NotReady"
+        self.c.vm("ctr-b1", "tenant-b", "hv102", "10.199.30.40", "lab-container", "dock-alpine-322")
+        self.c.hosts["ctr-b1"] = "tenant-b"
+        self.c.stacks[("tenant-b", "compose-demo")] = "ctr-b1"
+        _, out = self.quiet(f.evacuate, "hv102")
+        self.assertIn("PaaS recovery needs an after hook", out)
+        self.assertIn("Compose stacks need manual recovery", out)
+        self.assertIn(("tenant-a", "paas-demo-1"), self.c.containers)
+        self.assertIn(("tenant-b", "compose-demo"), self.c.stacks)
+        self.assertEqual(self.c.vms["web1"]["node"], "hv103")
 
 
 if __name__ == "__main__":

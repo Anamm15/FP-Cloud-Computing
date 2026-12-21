@@ -58,6 +58,32 @@ def test_roles_are_enforced(client):
     assert client.get("/provider/tenants", headers=H["alice"]).status_code == 403
     assert client.get("/audit/events", headers=H["bob"]).status_code == 403
     assert client.get("/tenant/me", headers=H["admin"]).status_code == 403   # provider is not a tenant
+
+
+def test_recovery_sessions_are_available_on_onboarding_and_scoped_to_the_tenant(client):
+    provider = H["admin"]
+    path = "/provider/tenants/recovery-demo/recovery-token"
+    body = dict(name="recovery-demo", admin_username="recovery-admin", admin_password="recovery-pass-1")
+    assert client.post(path, headers=provider).status_code == 404
+    assert client.post("/provider/tenants", headers=provider, json=body).status_code == 201
+    assert client.post(path, headers=H["alice"]).status_code == 403
+    assert client.post(path).status_code == 401
+    reply = client.post(path, headers=provider)
+    assert reply.status_code == 200
+    assert reply.headers["Cache-Control"] == "no-store"
+    recovery = {"Authorization": "Bearer " + reply.json()["access_token"]}
+    me = client.get("/auth/me", headers=recovery).json()
+    assert (me["role"], me["tenant"], me["tenant_admin"]) == ("consumer", "recovery-demo", False)
+    assert client.get("/tenant/me", headers=recovery).json()["name"] == "recovery-demo"
+    assert client.get("/provider/tenants", headers=recovery).status_code == 403
+    assert client.post("/tenant/users", headers=recovery, json=dict(
+        username="recovery-member", password="recovery-pass-2")).status_code == 403
+    assert client.post("/provider/tenants/tenant-a/recovery-token", headers=recovery).status_code == 403
+    assert client.delete("/provider/tenants/recovery-demo", headers=provider).status_code == 204
+    assert client.get("/auth/me", headers=recovery).status_code == 401
+    assert client.post("/provider/tenants", headers=provider, json=body).status_code == 201
+    assert client.get("/auth/me", headers=recovery).status_code == 401
+    assert client.delete("/provider/tenants/recovery-demo", headers=provider).status_code == 204
     assert client.get("/tenant/me").status_code == 401
 
 

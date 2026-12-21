@@ -55,7 +55,12 @@ def reclaim_hosts(paas, app, retired, report):
     candidates = [host["name"] for host in paas.hosts()
                   if host["name"] in retired and host["status"] == "ready"
                   and not host["containers"] and not host["stacks"]]
-    if candidates and not paas.api.call("GET", "/config").get("verified_scale_down"):
+    if not candidates:
+        return
+    config = paas.api.call("GET", "/config")
+    if config.get("automatic_scale_down"):
+        return
+    if not config.get("verified_scale_down"):
         raise Error("The CaaS add-on must support verified host scale-down")
     for host in candidates:
         try:

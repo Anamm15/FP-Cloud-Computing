@@ -66,7 +66,7 @@ Autoscaling aktif secara bawaan setelah `paas deploy` berhasil. Jika tenant belu
 | `interval` | `10` detik | Jeda antara sampel router. |
 | `cooldown` | `60` detik | Jeda sebelum autoscaler boleh mengubah replika lagi setelah percobaan scaling. |
 
-Scale-up memakai penempatan PaaS lintas host fisik. Scale-down menunggu router menyelesaikan koneksi lama sebelum menghapus replika. Host yang ditinggalkan diperiksa melalui operasi `verify_empty=true` bila inventaris CaaS kosong. [Runbook scale-down](../../provider/runbook.md#3-scale-down-an-empty-container-host)
+Scale-up memakai penempatan PaaS lintas host fisik. Scale-down menunggu router menyelesaikan koneksi lama sebelum menghapus replika. Jika scale-down otomatis CaaS aktif, add-on mengambil alih penghapusan host kosong setelah masa idle. Jika fitur itu nonaktif, autoscaler PaaS tetap memakai operasi `verify_empty=true` pada host yang ditinggalkan. [Runbook scale-down](../../provider/runbook.md#3-scale-down-an-empty-container-host)
 
 ### Penyimpanan akun worker
 

@@ -31,39 +31,35 @@ Dari PC utama, jalankan `sudo ./cluster.sh hubctl nodes` dan tunggu spoke baru b
 
 <a id="3-scale-down-an-empty-container-host"></a>
 
-## 3. Prosedur scale-down container host kosong
+## 3. Scale-down otomatis container host kosong
 
-### 1. Siapkan layanan dan kurangi replika
+### Menjalankan add-on
 
-Dari direktori `vdc-cluster/` pada host provider, jalankan `sudo ./cluster.sh update all` untuk memperbarui Cloud API serta skrip hub dan spoke. Jalankan add-on CaaS versi terbaru dengan direktori state yang sama.
-
-Kurangi replika melalui CLI atau manifest workload. Contohnya, jalankan `paas scale demo 1` untuk aplikasi PaaS, lalu pastikan replika yang tersisa masih melayani trafik. Router, container yang berhenti, dan stack Compose tetap dihitung sebagai workload pada host.
-
-### 2. Temukan kandidat host kosong
-
-Dari root repo, gunakan token Cloud API provider atau tenant di variabel `TOKEN`, lalu jalankan:
+Gunakan Cloud API serta skrip hub dan spoke yang mendukung penghapusan VM terverifikasi. Jika cluster masih memakai versi lama, jalankan `sudo ./cluster.sh update all` dari direktori `vdc-cluster/`. Jalankan add-on dari root repo di PC utama dengan direktori state CaaS yang sama dan satu akun Cloud API berperan provider.
 
 ```bash
-./services/catalog/scale-down.sh --tenant tenant-a
+export VDC_CONTAINERS_PROVIDER_USER=admin
+read -rsp 'Password akun provider: ' VDC_CONTAINERS_PROVIDER_PASSWORD
+printf '\n'
+export VDC_CONTAINERS_PROVIDER_PASSWORD
+./services/catalog/start-containers.sh
 ```
 
-Pilih host berstatus `ready` dengan `candidate: true`. Daftar ini berdasarkan inventaris CaaS. Pastikan host sudah bebas dari tanggung jawab layanan dan hentikan sementara aktivitas Docker atau SSH langsung pada VM tersebut.
+Untuk layanan yang dijalankan lewat systemd, berikan kedua variabel lewat konfigurasi environment layanan. Pemeriksa berjalan selama add-on aktif dan mencakup semua tenant. `GET /addon/containers/config` menampilkan `automatic_scale_down`, `idle_seconds`, dan `scale_down_interval`. CaaS tetap melayani workload jika kredensial provider belum disiapkan. Gunakan `--idle-seconds 0` untuk menonaktifkan pemeriksa, misalnya saat perlu mempertahankan host kosong yang sudah disiapkan.
 
-### 3. Hapus host melalui verifikasi CaaS
+### Cara kerja
 
-Ganti `ctr-tenant-a-2` dengan nama host yang dipilih:
+1. Setiap 60 detik, CaaS mencari host `ready` tanpa container atau stack terdaftar. Saat pertama terlihat kosong, CaaS mencatat waktu mulai idle. Host harus kosong setidaknya 900 detik (15 menit). Penempatan workload baru mereset waktu tersebut. Operator bisa mengubah keduanya lewat `--scale-down-interval` dan `--idle-seconds`.
+2. Setelah waktunya lewat, CaaS memeriksa ulang inventaris di bawah kunci penempatan tenant dan menandai host `deleting`. Job memeriksa seluruh container Docker, termasuk yang berhenti atau dibuat langsung, dan semua volume Docker melalui SSH. Job kemudian mencocokkan nama, tenant, dan IP host dengan VM aktif di Cloud API.
+3. CaaS meminta penghapusan VM **terverifikasi**. Job CaaS berstatus `finished` setelah spoke mengonfirmasi penghapusan domain libvirt dan disk, job Cloud selesai, dan catatan host terhapus. Gunakan tab **Container hosts**, inventaris VM, dan log job `host-delete-…` untuk memeriksa hasilnya.
 
-```bash
-./services/catalog/scale-down.sh --tenant tenant-a --apply ctr-tenant-a-2
-```
+Scale-down host mengikuti siklus hidup workload. Kurangi replika via CLI, manifest, atau autoscaler PaaS. Router, container yang berhenti, dan stack yang masih tercatat tetap menahan host. Gunakan penyimpanan persisten untuk data yang dibutuhkan di luar masa pakai host karena penghapusan terverifikasi menghapus seluruh disk VM.
 
-CaaS memblokir penempatan workload baru dan memeriksa container, stack, serta volume Docker. Jika host tidak bisa dijangkau, pemeriksaan gagal, atau volume masih ada, hentikan proses dan periksa penyebabnya. Jika ada volume, konfirmasi isinya dengan tenant dan cadangkan atau hapus secara eksplisit sebelum mencoba lagi.
+### Gangguan dan tindakan manual
 
-### 4. Pastikan host dan VM sudah terhapus
-
-Tunggu hingga job CaaS berstatus `finished`. Status itu muncul setelah node mengonfirmasi penghapusan domain libvirt dan file disk VM, Cloud API menghapus catatan VM, dan CaaS menghapus catatan container host. Periksa bahwa host hilang dari menu **Container hosts** dan VM hilang dari inventaris Cloud API. Uji URL aplikasi yang tersisa dari PC kampus dan cek meter VM pada interval berikutnya. Riwayat pemakaian tetap tersedia.
-
-Jika job gagal atau melebihi batas waktu, periksa job CaaS, job Cloud API, dan kondisi node sebelum mencoba kembali.
+- Jika SSH atau pemeriksaan Docker gagal, host kembali `ready` dan bisa diperiksa lagi setelah masa idle. Untuk volume Docker, konfirmasi isinya dengan tenant sebelum mencadangkan atau menghapusnya.
+- Jika penghapusan VM sudah diminta tetapi job gagal, CaaS mempertahankan catatan host berstatus `error`. Periksa log job CaaS, job Cloud API, dan kondisi spoke sebelum menindaklanjuti.
+- Untuk pemeliharaan terencana yang perlu segera membebaskan host, pakai token provider atau tenant di `TOKEN` dan jalankan `./services/catalog/scale-down.sh --tenant tenant-a --apply ctr-tenant-a-2`. Hilangkan `--apply ctr-tenant-a-2` untuk memeriksa daftar kandidat. Kedua jalur penghapusan memakai verifikasi yang sama.
 
 ## 4. Mengeluarkan dan menggabungkan kembali spoke secara terencana
 
@@ -115,6 +111,6 @@ Jika job gagal atau melebihi batas waktu, periksa job CaaS, job Cloud API, dan k
 
 ## 6. Menguji panduan operasional
 
-- **Simulasi scale-down.** Pada tenant uji sementara, buat dua container host dan tempatkan beban kerja pada salah satunya. Pastikan mode pemeriksaan hanya menandai host kosong sebagai kandidat. Hapus kandidat dan pastikan VM-nya hilang. Coba hapus host yang masih terpakai dan pastikan perintah menghasilkan error. Keberadaan volume pada host uji juga harus mencegah penghapusan.
+- **Simulasi scale-down.** Pada tenant uji sementara, buat dua host dan jalankan workload di salah satunya. Tunggu masa idle dan cek bahwa job `host-delete` berjalan otomatis untuk host kosong. VM host kosong harus hilang dan URL workload harus tetap berfungsi. Tambahkan volume Docker pada host uji kosong lain dan cek bahwa job menolak menghapusnya.
 - **Simulasi penggabungan kembali.** Buat VM tamu uji sementara pada spoke uji, lalu hentikan spoke dari PC tempatnya berjalan. Dari PC utama, tunggu status `NotReady`. Nyalakan spoke yang sama dan pastikan VM tamu serta endpoint semula kembali tersedia. Catat kondisi sebelum dan sesudah uji. Biarkan hub tetap berjalan.
 - **Simulasi penggantian.** Gunakan data yang boleh dihapus pada spoke uji terpisah. Praktikkan pemulihan kehilangan permanen dengan spoke cadangan. Verifikasi aplikasi hasil deploy ulang dan data yang dipulihkan sebelum menonaktifkan sumber daya uji yang lama.

@@ -22,12 +22,14 @@ class FakeCaas:
         self.locked = set()
         self.router_epoch = "10"
         self.request_count = 0
+        self.automatic_scale_down = False
 
     def call(self, method, path="", body=None, missing=False):
         if method == "GET":
             path = path.partition("?")[0]
             if path == "/config":
-                return {"host_selection": True, "physical_host_placement": True, "max_hosts": 2, "verified_scale_down": True}
+                return {"host_selection": True, "physical_host_placement": True, "max_hosts": 2,
+                        "verified_scale_down": True, "automatic_scale_down": self.automatic_scale_down}
             if path == "/hosts":
                 return [dict(h, stacks=[], containers=[c["name"] for c in self.containers.values()
                                                        if c["host"] == h["name"]]) for h in self.hosts]
@@ -290,6 +292,15 @@ class AutoscalerTest(unittest.TestCase):
         self.assertEqual(self.paas.current("demo").replicas, 1)
         self.assertEqual(len(self.api.hosts), 2)
         self.assertIn("paasdb-test", self.api.containers)
+
+    def test_scale_down_leaves_empty_host_for_caas_when_automatic_reclaim_is_enabled(self):
+        self.api.automatic_scale_down = True
+        self.paas.apply(replace(self.app, replicas=2))
+        for _ in range(4):
+            self.sample(0)
+        self.assertEqual(self.paas.current("demo").replicas, 1)
+        self.assertEqual(len(self.api.hosts), 2)
+        self.assertFalse(any(method == "DELETE" and path.startswith("/hosts/") for method, path, _ in self.api.mutations))
 
     def test_scale_down_requires_a_healthy_retained_replica(self):
         self.paas.apply(replace(self.app, replicas=2))

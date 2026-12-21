@@ -50,6 +50,9 @@ images by category and selects the recommended flavor. Tenants can choose anothe
 New hosts created from `dock-alpine-322` can start the preloaded catalog images without
 tenant internet access. Other images use the cache below or are pulled from their registry.
 
+To enable automatic scale-down when the add-on starts, pass the provider account through
+`VDC_CONTAINERS_PROVIDER_USER` and `VDC_CONTAINERS_PROVIDER_PASSWORD`. [Provider runbook](../../provider/runbook.md#3-scale-down-an-empty-container-host)
+
 ### Local cache
 
 `cache_dir` in `container-host.json` is relative to the catalog directory. The add-on copies
