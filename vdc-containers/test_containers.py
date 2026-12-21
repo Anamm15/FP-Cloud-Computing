@@ -124,6 +124,7 @@ class Kit:
         self.vms, self.keys, self.ports, self.ips, self.fips, self.jobs, self.calls = {}, {}, {}, {}, {}, {}, []
         self.job_results = {}
         self.fail_host_delete = False
+        self.verified_delete_available = True
         self.spokes = ["hv101", "hv201"]
         self.next_ip = {"tenant-a": 10, "tenant-b": 10}
 
@@ -186,7 +187,9 @@ class KitHandler(BaseHTTPRequestHandler):
             jid = p.split("/")[-1]
             return self.ans(200, dict(id=jid, state=KIT.jobs.get(jid, "unknown"), result=KIT.job_results.get(jid)))
         if p.startswith("/tenant/vms/") or p.startswith("/provider/vms/"):
-            v = KIT.vms.get(p.split("/")[-1])
+            if p.endswith("/verified") and not KIT.verified_delete_available:
+                return self.ans(404, {"detail": "Not Found"})
+            v = KIT.vms.get(p.removesuffix("/verified").split("/")[-1])
             if not v or (t and v["tenant"] != t):
                 return self.ans(404, {"detail": "no such VM"})
             if m == "DELETE":
@@ -517,20 +520,47 @@ class ContainerService(unittest.TestCase):
     def test_16_verified_scale_down_blocks_local_data_and_waits_for_provider_job(self):
         host = self.call("GET", "/hosts")[1][0]
         name = host["name"]
+        script = os.path.join(HERE, "..", "services", "catalog", "scale-down.sh")
+
+        def scale_down(*args):
+            return subprocess.run(
+                ["bash", script, "--tenant", "tenant-a", *args],
+                env={**os.environ, "CONTAINER_API": self.url, "TOKEN": "tok-p"},
+                capture_output=True, text=True, timeout=15,
+            )
+
+        self.wait(self.call("POST", "", {"name": "stopped-test", "image": "nginx:alpine", "host": name}))
+        self.assertEqual(self.call("POST", "/stopped-test/stop")[0], 200)
+        plan = scale_down()
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertFalse(next(h["candidate"] for h in json.loads(plan.stdout) if h["name"] == name))
+        self.assertNotEqual(scale_down("--apply", name).returncode, 0)
+        self.assertIn(name, KIT.vms)
+        self.wait(self.call("DELETE", "/stopped-test"))
+
         state_file = os.path.join(HOSTS, host["ip"] + ".json")
         state = host_state(host["ip"])
         with open(state_file, "w") as f:
             json.dump(dict(state, volumes=["tenant-data"]), f)
-        path = f"/hosts/{name}?tenant=tenant-a&verify_empty=true"
-        result = self.wait(self.call("DELETE", path, token="tok-p"), token="tok-p", ok=False)
-        self.assertIn("still has Docker containers or volumes", result["error"])
+        plan = scale_down()
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertTrue(next(h["candidate"] for h in json.loads(plan.stdout) if h["name"] == name))
+        blocked = scale_down("--apply", name)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("still has Docker containers or volumes", blocked.stderr)
         self.assertIn(name, KIT.vms)
         self.assertEqual(self.call("GET", f"/hosts/{name}")[1]["status"], "ready")
         with open(state_file, "w") as f:
             json.dump(state, f)
-        self.wait(self.call("DELETE", path, token="tok-p"), token="tok-p")
+        result = scale_down("--apply", name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        job = json.loads(result.stdout)
+        self.assertEqual(job["state"], "finished")
+        self.assertTrue(any("VM removal on the node confirmed" in line for line in job["log"]))
         self.assertNotIn(name, KIT.vms)
         self.assertEqual(self.call("GET", f"/hosts/{name}")[0], 404)
+        self.assertTrue(any(method == "DELETE" and path == f"/provider/vms/{name}/verified"
+                            for _, method, path, _ in KIT.calls))
         self.assertTrue(any(method == "GET" and path.startswith("/provider/jobs/vm-delete-")
                             for _, method, path, _ in KIT.calls))
 
@@ -544,6 +574,16 @@ class ContainerService(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/hosts/{name}")[1]["status"], "error")
         self.wait(self.call("DELETE", f"/hosts/{name}", token="tok-p"), token="tok-p")
         self.assertEqual(self.call("GET", f"/hosts/{name}")[0], 404)
+
+    def test_18_verified_scale_down_does_not_fall_back_to_regular_delete(self):
+        self.wait(self.call("POST", "/hosts", {}))
+        name = self.call("GET", "/hosts")[1][0]["name"]
+        with patch.object(KIT, "verified_delete_available", False):
+            failed = self.wait(self.call("DELETE", f"/hosts/{name}?verify_empty=true"), ok=False)
+        self.assertEqual(failed["state"], "failed")
+        self.assertIn(f"DELETE /tenant/vms/{name}/verified", failed["error"])
+        self.assertIn(name, KIT.vms)
+        self.assertEqual(self.call("GET", f"/hosts/{name}")[1]["status"], "error")
 
 
 class LifecycleUsageTest(unittest.TestCase):

@@ -58,9 +58,9 @@ def create(tenant, name, image=None, node=None, ip=None, mem=None, cpus=None, di
 
 
 @expose("vms.delete")
-def delete(name, **kw):
+def delete(name, verified=False, **kw):
     check("name", name)
-    hub("vm", "del", name)
+    hub("vm", "del-verified" if verified else "del", name)
     return dict(deleted=name, address="released")
 
 

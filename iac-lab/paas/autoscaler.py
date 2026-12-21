@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Scale one deployed app using request counts from its tenant's PaaS router."""
 import argparse
-from dataclasses import replace
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import json
 import math
 import os
+from pathlib import Path
 from threading import Event
 import signal
 import time
+from types import SimpleNamespace
 
 import requests
 
 from controller import Api, Error, Paas, router_name
 import router
+
+DEFAULT_CONFIG = Path(__file__).with_name("autoscale.json")
 
 
 def emit(event, **fields):
@@ -44,7 +49,7 @@ def resize(paas, app, expected, target):
         return {item["host"] for index, item in active.items() if index > target}
 
 
-def reclaim_hosts(paas, app, retired):
+def reclaim_hosts(paas, app, retired, report):
     if not retired:
         return
     candidates = [host["name"] for host in paas.hosts()
@@ -56,9 +61,41 @@ def reclaim_hosts(paas, app, retired):
         try:
             # Same verified CaaS operation as services/catalog/scale-down.sh.
             paas.api.job("DELETE", f"/hosts/{host}?verify_empty=true", missing=True)
-            emit("host-removal-complete", app=app, host=host, container_hosts=len(paas.hosts()))
+            report("host-removal-complete", app=app, host=host, container_hosts=len(paas.hosts()))
         except (Error, requests.RequestException) as exc:
-            emit("host-removal-failed", app=app, host=host, error=str(exc))
+            report("host-removal-failed", app=app, host=host, error=str(exc))
+
+
+@dataclass(frozen=True)
+class Policy:
+    min_replicas: int
+    max_replicas: int
+    up_rps: float
+    down_rps: float
+    interval: float
+    up_windows: int
+    down_windows: int
+    cooldown: float
+
+    @classmethod
+    def from_file(cls, path):
+        return cls(**json.loads(Path(path).read_text()))
+
+    def __post_init__(self):
+        for key in ("min_replicas", "max_replicas", "up_windows", "down_windows"):
+            if type(getattr(self, key)) is not int:
+                raise ValueError(f"{key} must be an integer")
+        for key in ("up_rps", "down_rps", "interval", "cooldown"):
+            if type(getattr(self, key)) not in (int, float):
+                raise ValueError(f"{key} must be a number")
+        if not 1 <= self.min_replicas <= self.max_replicas <= 99:
+            raise ValueError("replica limits must satisfy 1 <= min <= max <= 99")
+        if not 0 < self.down_rps < self.up_rps < math.inf:
+            raise ValueError("request thresholds must satisfy 0 < down-rps < up-rps")
+        if not 1 <= self.interval <= 3600 or not 0 <= self.cooldown <= 86400:
+            raise ValueError("interval must be 1–3600 seconds and cooldown must be 0–86400 seconds")
+        if not 1 <= min(self.up_windows, self.down_windows) <= max(self.up_windows, self.down_windows) <= 3600:
+            raise ValueError("window counts must be 1–3600")
 
 
 class Autoscaler:
@@ -71,7 +108,8 @@ class Autoscaler:
         self.previous = None
         self.streak = 0
 
-    def step(self, paas):
+    def step(self, paas, *, report=None, mutation=nullcontext):
+        report = report or emit
         settings = self.settings
         app = settings.app
         gateway, items = paas.inventory(app)
@@ -93,7 +131,7 @@ class Autoscaler:
         host_count = len(paas.hosts())
         if not previous or identity != previous[0] or total < previous[1] or now <= previous[2]:
             self.streak = 0
-            emit("baseline", app=app, replicas=replicas, container_hosts=host_count)
+            report("baseline", app=app, replicas=replicas, container_hosts=host_count)
             return
 
         # The counter includes the single private scrape in this interval.
@@ -101,6 +139,10 @@ class Autoscaler:
         target = replicas
         if now < self.resume_at:
             self.streak = 0
+        elif replicas < settings.min_replicas:
+            target += 1
+        elif replicas > settings.max_replicas:
+            target -= 1
         elif rps > settings.up_rps and replicas < settings.max_replicas:
             self.streak = max(0, self.streak) + 1
             if self.streak >= settings.up_windows:
@@ -111,42 +153,29 @@ class Autoscaler:
                 target -= 1
         else:
             self.streak = 0
-        emit("sample", app=app, rps=round(rps, 3), replicas=replicas, target=target, container_hosts=host_count)
+        report("sample", app=app, rps=round(rps, 3), replicas=replicas, target=target, container_hosts=host_count)
         if target != replicas:
-            try:
-                retired = resize(paas, app, names, target)
-                emit("scaled", app=app, replicas=target, container_hosts=len(paas.hosts()))
-                reclaim_hosts(paas, app, retired)
-            finally:
-                self.reset()
-                self.resume_at = time.monotonic() + settings.cooldown
+            with mutation():
+                try:
+                    retired = resize(paas, app, names, target)
+                    report("scaled", app=app, replicas=target, container_hosts=len(paas.hosts()))
+                    reclaim_hosts(paas, app, retired, report)
+                finally:
+                    self.reset()
+                    self.resume_at = time.monotonic() + settings.cooldown
 
 
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app")
-    parser.add_argument("--min-replicas", type=int, default=1)
-    parser.add_argument("--max-replicas", type=int, default=2)
-    parser.add_argument("--up-rps", type=float, default=30)
-    parser.add_argument("--down-rps", type=float, default=10)
-    parser.add_argument("--interval", type=float, default=10, help="seconds between samples")
-    parser.add_argument("--up-windows", type=int, default=2)
-    parser.add_argument("--down-windows", type=int, default=3)
-    parser.add_argument("--cooldown", type=float, default=60, help="seconds after a scaling attempt")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     args = parser.parse_args(argv)
     try:
         router_name(args.app)
-    except Error as exc:
+        policy = Policy.from_file(args.config)
+    except (Error, OSError, TypeError, ValueError) as exc:
         parser.error(str(exc))
-    if not 1 <= args.min_replicas <= args.max_replicas <= 99:
-        parser.error("replica limits must satisfy 1 <= min <= max <= 99")
-    if not 0 < args.down_rps < args.up_rps < math.inf:
-        parser.error("request thresholds must satisfy 0 < down-rps < up-rps")
-    if not 0 < args.interval < math.inf or not 0 <= args.cooldown < math.inf:
-        parser.error("interval must be positive and cooldown must be nonnegative")
-    if min(args.up_windows, args.down_windows) < 1:
-        parser.error("both window counts must be positive")
-    return args
+    return SimpleNamespace(app=args.app, **asdict(policy))
 
 
 def main():

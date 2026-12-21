@@ -1,0 +1,10 @@
+{
+  "min_replicas": 1,
+  "max_replicas": 2,
+  "up_rps": 30,
+  "down_rps": 10,
+  "interval": 10,
+  "up_windows": 2,
+  "down_windows": 3,
+  "cooldown": 60
+}

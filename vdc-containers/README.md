@@ -164,7 +164,8 @@ deleted the same way.
 
 For routine scale-down, use the [verified procedure](../provider/runbook.md#3-scale-down-an-empty-container-host).
 The `verify_empty=true` deletion option requires a ready host. It checks for any Docker
-containers or volumes before requesting VM deletion. The CaaS job waits for the Cloud API job.
+containers or volumes before requesting verified VM deletion. CaaS removes the host record
+after the node confirms the libvirt domain and guest disks are gone and the Cloud job finishes.
 
 | To change | How |
 |---|---|

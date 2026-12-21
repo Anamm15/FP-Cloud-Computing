@@ -231,6 +231,33 @@ def test_delete_vm_releases_quota(client):
     assert client.get("/tenant/me", headers=H["bob"]).json()["usage"]["vms"] == 1
 
 
+def test_verified_delete_requires_confirmation_before_removing_vm(client, hub, monkeypatch):
+    name = "verify-removal"
+    created = client.post("/tenant/vms", headers=H["bob"], json={"name": name, "flavor": "tiny"})
+    assert created.status_code == 202
+    run_jobs()
+    assert client.delete(f"/tenant/vms/{name}/verified", headers=H["alice"]).status_code == 404
+
+    monkeypatch.setattr(hub, "fail_verified_delete", True)
+    rejected = client.delete(f"/tenant/vms/{name}/verified", headers=H["bob"])
+    assert rejected.status_code == 202
+    run_jobs()
+    failed = client.get(rejected.json()["status_url"], headers=H["bob"]).json()
+    assert failed["state"] == "failed" and "node could not confirm" in failed["error"]
+    assert name in hub.vms
+    assert client.get(f"/tenant/vms/{name}", headers=H["bob"]).json()["status"] == "error"
+
+    monkeypatch.setattr(hub, "fail_verified_delete", False)
+    accepted = client.delete(f"/provider/vms/{name}/verified", headers=H["admin"])
+    assert accepted.status_code == 202
+    run_jobs()
+    assert client.get(accepted.json()["status_url"], headers=H["admin"]).json()["state"] == "finished"
+    assert f"hubctl vm del-verified {name}" in hub.calls
+    assert client.get(f"/tenant/vms/{name}", headers=H["bob"]).status_code == 404
+    assert name not in hub.vms
+    assert client.get("/tenant/me", headers=H["bob"]).json()["usage"]["vms"] == 1
+
+
 def test_tenant_made_with_hubctl_is_invisible_until_imported(client, hub):
     # what happens when someone runs: hubctl tenant add tenant-x 150 10.150.20.0/24; hubctl vm add tenant-x x1
     hub.tenants["tenant-x"] = (150, "10.150.20.0/24")

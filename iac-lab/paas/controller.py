@@ -33,13 +33,17 @@ class Error(Exception):
     pass
 
 
+class SessionExpired(Error):
+    pass
+
+
 class Api:
-    def __init__(self):
+    def __init__(self, *, portal=None, token=None):
         cloud = os.environ.get("VDC_API")
-        portal = os.environ.get("VDC_PORTAL")
-        if not cloud or not portal:
+        portal = portal or os.environ.get("VDC_PORTAL")
+        token = token or os.environ.get("PAAS_TENANT_TOKEN")
+        if not portal or not (cloud or token):
             raise Error("set VDC_API, VDC_PORTAL, VDC_USER and VDC_PASS")
-        token = os.environ.get("PAAS_TENANT_TOKEN")
         self.session = requests.Session() if token else Vdc(api=cloud).s
         if token:
             self.session.headers["Authorization"] = f"Bearer {token}"
@@ -50,6 +54,8 @@ class Api:
         response = self.session.request(method, self.url + path, json=body, timeout=65)
         if missing and response.status_code == 404:
             return None
+        if response.status_code == 401:
+            raise SessionExpired("CaaS rejected the tenant session")
         if not response.ok:
             # The API may embed a container specification in validation errors.
             raise Error(f"CaaS {method} {path or '/'} returned HTTP {response.status_code}")

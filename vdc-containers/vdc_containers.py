@@ -775,12 +775,19 @@ def job_delete_host(log, kit, me, h, verify_empty=False):
             command = f"{h['root'] or ''} sh -ec {shlex.quote(check)}".strip()
             if ssh(h, command, timeout=30):
                 raise Fail(409, f"{h['name']} still has Docker containers or volumes")
-        log(f"deleting VM {h['name']} (DELETE {side}/vms/{h['name']})")
+        path = f"{side}/vms/{h['name']}"
+        if verify_empty:
+            path += "/verified"
+        log(f"deleting VM {h['name']} (DELETE {path})")
         deletion_requested = True
-        r = kit.call("DELETE", f"{side}/vms/{h['name']}", ok404=True)
+        r = kit.call("DELETE", path, ok404=not verify_empty)
+        if verify_empty and not (r and r.get("job")):
+            raise Fail(502, "Cloud API did not return a verified VM delete job")
         if r and r.get("job"):
             log(f"waiting for cloud job {r['job']}")
             kit.wait_job(r["job"], log, Conf.timeout_vm, side=side)
+        if verify_empty:
+            log(f"VM removal on the node confirmed for {h['name']}")
         if h.get("ip"):
             forget_host_key(h["ip"])
         x("DELETE FROM hosts WHERE name=?", (h["name"],))

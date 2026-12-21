@@ -51,6 +51,7 @@
 #                                        the Ready node with most free RAM; NODE / --node forces one;
 #                                        --group G: guests of one group are kept apart by the policy
 #   hubctl vm del NAME
+#   hubctl vm del-verified NAME
 #   hubctl vm info NAME                  image, address, MAC, node, login, SSH port
 #   hubctl vm placement NAME             how the guest's node was chosen (policy, ranking, reasons)
 #   hubctl vm console NAME               (Ctrl-] to leave)
@@ -1603,12 +1604,18 @@ cmd_autostart() {
 cmd_vm() {
   case ${1:-} in
     add) shift; cmd_vm_add "$@" ;;
-    del)
-      [ $# -eq 2 ] || die "usage: hubctl vm del NAME"
+    del|del-verified)
+      [ $# -eq 2 ] || die "usage: hubctl vm $1 NAME"
+      [ "$1" != del-verified ] || lock
       node=$(field "$VMS" "$2" 3)
       [ -n "$node" ] || die "no guest $2"
-      run_on "$node" "lab-guest del $2" || echo "warning: $node unreachable, removing from registry" >&2
-      lock
+      if [ "$1" = del-verified ]; then
+        is_tname "$2" || die "bad name"
+        run_on "$node" "lab-guest del-verified $2" || die "could not verify deletion of guest $2 on $node"
+      else
+        run_on "$node" "lab-guest del $2" || echo "warning: $node unreachable, removing from registry" >&2
+        lock
+      fi
       del_line "$VMS" "$2"
       [ ! -e "$POWER" ] || del_line "$POWER" "$2"
       [ ! -e "$GROUPS_F" ] || del_line "$GROUPS_F" "$2"

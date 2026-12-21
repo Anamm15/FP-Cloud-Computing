@@ -1,7 +1,8 @@
 """Regression coverage for placement, reconciliation, and safe router changes."""
 import unittest
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import autoscaler
@@ -245,9 +246,8 @@ class AutoscalerTest(unittest.TestCase):
         self.paas = Paas(self.api)
         self.app = App("demo", "nginx:alpine")
         self.paas.apply(self.app)
-        self.scaler = autoscaler.Autoscaler(autoscaler.arguments([
-            "demo", "--up-rps", "20", "--down-rps", "5", "--cooldown", "20",
-        ]))
+        policy = replace(autoscaler.Policy.from_file(autoscaler.DEFAULT_CONFIG), up_rps=20, down_rps=5, cooldown=20)
+        self.scaler = autoscaler.Autoscaler(SimpleNamespace(app="demo", **asdict(policy)))
         self.now = 0
 
     def sample(self, client_requests):

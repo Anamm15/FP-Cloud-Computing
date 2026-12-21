@@ -6,6 +6,7 @@
 #                 --ip A.B.C.D/LEN --mac MAC [--mem MB] [--cpus N] [--disk SIZE]
 #                 [--gw A.B.C.D] [--dns A.B.C.D] [--keys BASE64]   (gateway, DNS, SSH keys)
 #   lab-guest del NAME
+#   lab-guest del-verified NAME          remove the domain and verify its disks are gone
 #   lab-guest list                       NAME TENANT STATE
 #
 # Base images come from the hub's image server once per node and are cached by checksum
@@ -228,6 +229,31 @@ cmd_del() {
   echo "guest $1 removed from $(hostname)"
 }
 
+cmd_del_verified() {
+  [ $# -eq 1 ] || die "usage: lab-guest del-verified NAME"
+  is_tname "$1" || die "bad name"
+  domains=$(virsh list --all --name) || die "cannot list domains on $(hostname)"
+  if printf '%s\n' "$domains" | grep -Fxq -- "$1"; then
+    active=$(virsh list --name) || die "cannot list active domains on $(hostname)"
+    if printf '%s\n' "$active" | grep -Fxq -- "$1"; then
+      virsh -q destroy "$1" || die "failed to stop guest $1"
+    fi
+    virsh -q undefine "$1" || die "failed to undefine guest $1"
+  fi
+  domains=$(virsh list --all --name) || die "cannot confirm removal of guest $1"
+  if printf '%s\n' "$domains" | grep -Fxq -- "$1"; then
+    die "guest $1 is still defined on $(hostname)"
+  fi
+  rm -f "$IMGDIR/$1.qcow2" "$IMGDIR/$1-seed.iso" || die "failed to remove disks for guest $1"
+  for disk in "$IMGDIR/$1.qcow2" "$IMGDIR/$1-seed.iso"; do
+    if [ -e "$disk" ] || [ -L "$disk" ]; then
+      die "guest disk remains: $disk"
+    fi
+  done
+  glog "del-verified $1"
+  echo "guest $1 and its disks removed from $(hostname)"
+}
+
 cmd_list() {
   for d in $(virsh list --all --name); do
     t=$(virsh desc "$d" 2>/dev/null | sed -n 's/.*tenant=\([^ ]*\).*/\1/p')
@@ -238,6 +264,7 @@ cmd_list() {
 case ${1:-} in
   add) shift; cmd_add "$@" ;;
   del) shift; cmd_del "$@" ;;
+  del-verified) shift; cmd_del_verified "$@" ;;
   list) cmd_list ;;
   *) sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac

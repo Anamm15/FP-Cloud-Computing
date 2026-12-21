@@ -320,12 +320,24 @@ def all_vms(tenant: Optional[str] = None, state: bool = False, s: Session = Depe
 
 @router.delete("/vms/{name}", response_model=Accepted, status_code=202, tags=[PROV], summary="Delete any VM")
 def delete_any_vm(name: str, c: Caller = Depends(provider), s: Session = Depends(get_session)):
+    return queue_delete_vm(name, c, s)
+
+
+@router.delete("/vms/{name}/verified", response_model=Accepted, status_code=202, tags=[PROV],
+               summary="Delete a VM only after its node confirms removal")
+def delete_any_vm_verified(name: str, c: Caller = Depends(provider), s: Session = Depends(get_session)):
+    return queue_delete_vm(name, c, s, verified=True)
+
+
+def queue_delete_vm(name, c, s, verified=False):
     v = s.get(Vm, name)
     if v is None:
         raise HTTPException(404, f"no VM {name}")
+    if v.status == "deleting":
+        raise HTTPException(409, f"{name} is already being deleted")
     v.status = "deleting"; s.add(v); s.commit()
     t = s.get(Tenant, v.tenant_id)
-    j = enqueue(s, c, "vm.delete", name, tasks.delete_vm, tenant_id=v.tenant_id, name=name)
+    j = enqueue(s, c, "vm.delete", name, tasks.delete_vm, tenant_id=v.tenant_id, name=name, verified=verified)
     audit(s, c, "vm.delete", name, "accepted", f"job {j.id}", tenant=t.name if t else "")
     return Accepted(job=j.id, status_url=f"/provider/jobs/{j.id}")
 

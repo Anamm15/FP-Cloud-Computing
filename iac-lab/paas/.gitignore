@@ -1,2 +1,4 @@
 .vdc-state.json
 .venv/
+.autoscale-state.json
+.autoscale-state.accounts.json

@@ -1,16 +1,16 @@
-# Phase 4 provider runbook
+# Panduan operasional provider Fase 4
 
-Use the main PC for hub and provider operations. Use the PC that owns a spoke VM for its local power operations. Record the tenant, spoke, guest names, job IDs, and timestamps when performing maintenance. The commands use example names throughout.
+Gunakan PC utama untuk mengelola hub dan layanan provider. Kelola daya VM spoke dari PC tempat VM tersebut berjalan. Saat melakukan pemeliharaan, catat tenant, spoke, nama VM tamu, ID job, dan waktu tindakan. Nama pada perintah di bawah adalah contoh.
 
-## 1. Add a spoke or a laptop
+## 1. Menambahkan spoke atau laptop
 
-On an existing physical host, run this from `vdc-cluster/` to add one spoke VM. The main PC can run multiple spoke VMs.
+Untuk menambah satu VM spoke pada host fisik yang sudah terdaftar, jalankan perintah berikut dari direktori `vdc-cluster/`. PC utama dapat menjalankan beberapa VM spoke.
 
 ```bash
 sudo ./cluster.sh spoke add 1
 ```
 
-For a new laptop, assign an unused host ID. For a wired connection, export the bundle on the main PC, copy it securely to the new laptop, and extract it into an empty cluster directory there. From that directory on the new laptop, initialize the host with its assigned ID and dedicated uplink NIC. This example uses ID 2 and `enp2s0`.
+Untuk laptop baru, pilih ID host yang belum dipakai. Jika memakai koneksi kabel, ekspor bundel dari PC utama, salin secara aman ke laptop baru, lalu ekstrak ke direktori cluster yang kosong. Dari direktori tersebut, inisialisasi host dengan ID dan antarmuka jaringan uplink yang dikhususkan untuk cluster. Contoh ini memakai ID 2 dan `enp2s0`.
 
 ```bash
 sudo ./cluster.sh host init 2 enp2s0
@@ -19,82 +19,100 @@ sudo ./cluster.sh mtu-check
 sudo ./cluster.sh spoke add 1
 ```
 
-For a remote laptop, export a per-host WireGuard bundle on the main PC and initialize the new laptop with the assigned ID and `--wg`. Use the steps for registering and checking a remote PC in the [remote-host guide](../vdc-cluster/README-remote-autostart.md). For wired setup, see [More than one PC](../vdc-cluster/README.md#more-than-one-pc).
+Untuk laptop jarak jauh, ekspor bundel WireGuard khusus host dari PC utama. Inisialisasi laptop baru dengan ID yang ditetapkan dan opsi `--wg`. Ikuti langkah pendaftaran dan pemeriksaan pada [panduan host jarak jauh](../vdc-cluster/README-remote-autostart.md). Untuk koneksi kabel, lihat [Konfigurasi dengan beberapa PC](../vdc-cluster/README.md#more-than-one-pc).
 
-On the main PC, run `sudo ./cluster.sh hubctl nodes`. Wait for the new spoke to show `Ready`. Check free RAM and use the portal or Cloud API to create a disposable guest if you need to prove placement and tenant connectivity. Remove the test guest through the same API when the check passes.
+Dari PC utama, jalankan `sudo ./cluster.sh hubctl nodes` dan tunggu spoke baru berstatus `Ready`. Periksa sisa RAM. Jika perlu membuktikan penempatan dan konektivitas tenant, buat VM tamu uji sementara lewat portal atau Cloud API. Hapus VM uji melalui jalur yang sama setelah pemeriksaan lulus.
 
-## 2. Onboard a tenant
+## 2. Menyiapkan tenant baru
 
-1. In the provider portal, create a tenant and its initial consumer account. Assign the documented quotas. Two `lab-container` hosts require 3 GiB of RAM, 4 vCPUs, 30 GB of storage, and two free VM slots. PaaS also needs campus port quota and a Ready spoke on a separate physical host for each replica.
-2. Confirm tenant internet access or the provider's image cache is available for initial Docker and image setup. Give the customer the portal URL and credentials through the lab's agreed channel.
-3. Ask the customer to sign in, provision the agreed test service, and verify its usage in the portal. Check the `vdc_meter.py` job and billing report if usage is missing.
+1. Buat tenant dan akun consumer awal melalui portal provider. Tetapkan kuota sesuai dokumentasi. Dua host `lab-container` membutuhkan RAM 3 GiB, 4 vCPU, penyimpanan 30 GB, dan dua slot VM kosong. PaaS juga membutuhkan kuota port kampus dan satu spoke berstatus `Ready` pada host fisik berbeda untuk setiap replika.
+2. Pastikan tenant dapat mengakses internet atau cache image provider tersedia untuk pemasangan Docker dan penarikan image pertama. Berikan URL portal dan kredensial kepada pelanggan melalui kanal yang disepakati di lab.
+3. Minta pelanggan login, menyiapkan layanan uji yang disepakati, dan memeriksa pemakaian di portal. Jika pemakaian belum muncul, periksa job `vdc_meter.py` dan laporan tagihan.
 
-## 3. Scale down an empty container host
+<a id="3-scale-down-an-empty-container-host"></a>
 
-First scale down the **workload** through its own CLI or manifest and verify its remaining replicas. For PaaS, `paas scale demo 1` changes the replica count. A host that still runs the router or another app is still in use. A stopped container or a Compose stack also occupies its host.
+## 3. Prosedur scale-down container host kosong
 
-From the repository root, with a provider or tenant Cloud API bearer token in `TOKEN`, list candidates for the selected tenant. Plan mode only reads the CaaS inventory.
+### 1. Siapkan layanan dan kurangi replika
+
+Dari direktori `vdc-cluster/` pada host provider, jalankan `sudo ./cluster.sh update all` untuk memperbarui Cloud API serta skrip hub dan spoke. Jalankan add-on CaaS versi terbaru dengan direktori state yang sama.
+
+Kurangi replika melalui CLI atau manifest workload. Contohnya, jalankan `paas scale demo 1` untuk aplikasi PaaS, lalu pastikan replika yang tersisa masih melayani trafik. Router, container yang berhenti, dan stack Compose tetap dihitung sebagai workload pada host.
+
+### 2. Temukan kandidat host kosong
+
+Dari root repo, gunakan token Cloud API provider atau tenant di variabel `TOKEN`, lalu jalankan:
 
 ```bash
 ./services/catalog/scale-down.sh --tenant tenant-a
 ```
 
-Pick a ready host marked `candidate: true` after confirming it has no remaining service responsibilities. Quiesce direct Docker or SSH work on that VM during the procedure. Replace the example host name with the selected name and apply.
+Pilih host berstatus `ready` dengan `candidate: true`. Daftar ini berdasarkan inventaris CaaS. Pastikan host sudah bebas dari tanggung jawab layanan dan hentikan sementara aktivitas Docker atau SSH langsung pada VM tersebut.
+
+### 3. Hapus host melalui verifikasi CaaS
+
+Ganti `ctr-tenant-a-2` dengan nama host yang dipilih:
 
 ```bash
 ./services/catalog/scale-down.sh --tenant tenant-a --apply ctr-tenant-a-2
 ```
 
-Run the updated CaaS add-on with its existing state directory before applying. The add-on blocks new placement on the selected host while checking it. It rejects tracked containers and stacks, then checks live Docker for any container or local Docker volume. If the host is unreachable or the check fails, stop and inspect. If volumes remain, have the tenant confirm what they contain and back up or remove them explicitly before retrying. Keep the container-host VM until that work is complete.
+CaaS memblokir penempatan workload baru dan memeriksa container, stack, serta volume Docker. Jika host tidak bisa dijangkau, pemeriksaan gagal, atau volume masih ada, hentikan proses dan periksa penyebabnya. Jika ada volume, konfirmasi isinya dengan tenant dan cadangkan atau hapus secara eksplisit sebelum mencoba lagi.
 
-After the job reports `finished`, confirm the host has disappeared from **Container hosts** and its VM has disappeared from the Cloud API inventory. Verify any remaining application URL from a campus client and check the VM meter on the next sampling interval. Historical usage still appears in the report. A job timeout calls for checking the CaaS and Cloud API job states before retrying.
+### 4. Pastikan host dan VM sudah terhapus
 
-## 4. Planned departure and rejoin
+Tunggu hingga job CaaS berstatus `finished`. Status itu muncul setelah node mengonfirmasi penghapusan domain libvirt dan file disk VM, Cloud API menghapus catatan VM, dan CaaS menghapus catatan container host. Periksa bahwa host hilang dari menu **Container hosts** dan VM hilang dari inventaris Cloud API. Uji URL aplikasi yang tersisa dari PC kampus dan cek meter VM pada interval berikutnya. Riwayat pemakaian tetap tersedia.
 
-1. On the main PC, record `sudo ./cluster.sh hubctl vms` and `sudo ./cluster.sh hubctl nodes`. Identify all guests on the target spoke and prepare capacity on other Ready spokes.
-2. Coordinate workload changes with the affected tenants. Recreate stateless workloads through their normal declarative deployment and verify traffic on the replacement. Back up stateful guests and restore their data on the replacement before deleting their old instances. For containers, remove the old workloads through CaaS, then use section 3 for the empty container host. Schedule a maintenance window if a single router or stateful service needs to move.
-3. Wait until the spoke shows zero guests. For temporary planned removal, leave gracefully from the PC that owns the spoke and stop the VM. For this example, the spoke is `hv102`.
+Jika job gagal atau melebihi batas waktu, periksa job CaaS, job Cloud API, dan kondisi node sebelum mencoba kembali.
+
+## 4. Mengeluarkan dan menggabungkan kembali spoke secara terencana
+
+1. Pada PC utama, simpan keluaran `sudo ./cluster.sh hubctl vms` dan `sudo ./cluster.sh hubctl nodes`. Identifikasi semua VM tamu pada spoke target dan siapkan kapasitas pada spoke lain yang berstatus `Ready`.
+2. Koordinasikan perubahan beban kerja dengan tenant terdampak. Deploy ulang beban kerja tanpa state melalui mekanisme deklaratifnya dan verifikasi trafik pada pengganti. Untuk VM yang menyimpan state, cadangkan dan pulihkan datanya pada VM pengganti sebelum menghapus instans lama. Untuk container, hapus beban kerja lama melalui CaaS, lalu ikuti bagian 3 untuk menghapus container host kosong. Jadwalkan waktu pemeliharaan jika router tunggal atau layanan yang menyimpan state perlu dipindahkan.
+3. Tunggu sampai spoke tidak memiliki VM tamu. Untuk pengeluaran sementara, jalankan prosedur keluar secara tertib dari PC tempat spoke berjalan, lalu hentikan VM. Contoh ini memakai spoke `hv102`.
 
    ```bash
    sudo ./cluster.sh ssh hv102 lab-agent leave
    sudo ./cluster.sh stop hv102
    ```
 
-4. To return that spoke, start the **same** VM. A graceful leave disables automatic joining until the agent explicitly rejoins. Run these commands on the owning PC, then check `hubctl nodes` on the main PC for the same name and `Ready` status.
+4. Untuk menggabungkannya kembali, nyalakan **VM yang sama**. Prosedur keluar secara tertib menonaktifkan penggabungan otomatis sampai agen diperintahkan bergabung kembali. Jalankan perintah berikut dari PC tempat spoke berjalan, lalu periksa `hubctl nodes` di PC utama untuk memastikan nama spoke tetap sama dan statusnya `Ready`.
 
    ```bash
    sudo ./cluster.sh start hv102
    sudo ./cluster.sh ssh hv102 lab-agent join
    ```
 
-   A spoke that intentionally left may make `start` report a join timeout. Once the VM is running, run the explicit join command. If its address is unavailable in DHCP mode, open `sudo ./cluster.sh console hv102` and run `lab-agent join` inside the spoke instead.
-5. For permanent planned retirement, run `sudo ./cluster.sh rm hv102` on its owning PC after confirming zero guests and checking the backups. This deletes the spoke VM disk. For a laptop with several spokes, repeat for each spoke. For a retired WireGuard laptop, remove its peer on the main PC only after draining its spokes.
+   Pada spoke yang sengaja dikeluarkan, perintah `start` bisa melaporkan batas waktu penggabungan terlampaui. Setelah VM menyala, jalankan perintah penggabungan secara eksplisit. Jika alamatnya belum tersedia dalam mode DHCP, buka `sudo ./cluster.sh console hv102` dan jalankan `lab-agent join` dari dalam spoke.
+5. Untuk menonaktifkan spoke secara permanen, pastikan jumlah VM tamu nol dan periksa cadangan sebelum menjalankan `sudo ./cluster.sh rm hv102` di PC tempatnya berjalan. Perintah ini menghapus disk VM spoke. Ulangi untuk setiap spoke pada laptop yang sama. Jika laptop memakai WireGuard, hapus peer-nya dari PC utama setelah semua spoke di laptop tersebut dikosongkan.
 
-## 5. Unplanned loss and recovery
+<a id="5-unplanned-loss-and-recovery"></a>
 
-### The original spoke can return
+## 5. Gangguan tak terencana dan pemulihan
 
-1. On the main PC, check `sudo ./cluster.sh hubctl nodes` and `sudo ./cluster.sh hubctl vms`. A missed heartbeat can leave the spoke `NotReady` with guests still registered. Record which routers and replicas depended on it. Test affected URLs from campus.
-2. Keep the existing spoke disk and guest registrations if the loss may be temporary. On its owning PC, check the uplink or WireGuard handshake with `sudo ./cluster.sh host show`, restore networking with `sudo ./cluster.sh net-up`, and run `sudo ./cluster.sh mtu-check`. Use `sudo ./cluster.sh list` to see whether the spoke VM still runs. If it is stopped, run `sudo ./cluster.sh start hv102` using its existing name and disk. The agent will rejoin automatically unless the spoke previously left explicitly.
-3. Wait for `Ready`, check guest state with `sudo ./cluster.sh hubctl vms`, then verify the container host and apps in the portal. Guests configured to run start again after a spoke reboot. Start an intentionally stopped guest through its normal Cloud API or portal control if the tenant expects it to run. Check the campus URL and its replica placement from a client.
+### Spoke lama masih bisa dipulihkan
 
-### The spoke or its disk is permanently lost
+1. Di PC utama, periksa `sudo ./cluster.sh hubctl nodes` dan `sudo ./cluster.sh hubctl vms`. Jika sinyal heartbeat terlewat, spoke bisa berstatus `NotReady` sementara VM tamunya tetap terdaftar. Catat router dan replika yang bergantung pada spoke tersebut. Uji URL terdampak dari jaringan kampus.
+2. Pertahankan disk spoke dan registrasi VM tamu jika gangguan mungkin bersifat sementara. Di PC tempat spoke berjalan, periksa koneksi uplink atau handshake WireGuard dengan `sudo ./cluster.sh host show`, pulihkan jaringan dengan `sudo ./cluster.sh net-up`, lalu jalankan `sudo ./cluster.sh mtu-check`. Gunakan `sudo ./cluster.sh list` untuk melihat apakah VM spoke masih menyala. Jika berhenti, jalankan `sudo ./cluster.sh start hv102` dengan nama dan disk yang sama. Agen akan bergabung kembali secara otomatis kecuali spoke sebelumnya dikeluarkan secara eksplisit.
+3. Tunggu status `Ready`, periksa kondisi VM tamu dengan `sudo ./cluster.sh hubctl vms`, lalu verifikasi container host dan aplikasi di portal. VM tamu yang dikonfigurasi untuk berjalan akan menyala kembali setelah spoke dimulai ulang. Jika VM tamu sebelumnya sengaja dihentikan, nyalakan melalui Cloud API atau portal jika tenant membutuhkannya. Dari klien, periksa URL kampus dan penempatan replika.
 
-1. Fence the old spoke before cleaning up registrations. Keep the VM powered off or the laptop disconnected from the underlay. For a lost WireGuard laptop, the main PC can revoke its peer with `sudo ./cluster.sh host remote del HOST_ID`. Record affected services, addresses, and available backups.
-2. Add a replacement spoke using section 1 and confirm its capacity. If a PaaS router survived on another spoke, check whether traffic still reaches its surviving replicas. If a router went down with the spoke, plan a redeploy of the router and confirm its newly assigned campus URL.
-3. With the affected tenant's approval, remove the lost container or stack records through the CaaS portal. Then remove the lost container host through **Container hosts**. This is an incident retirement after fencing and backup review. The verified scale-down script requires a reachable host. For ordinary IaaS VMs, use the Cloud API or provider portal to remove the lost registrations when you are ready to restore them. Check the Cloud jobs for completion. Deleting an unreachable guest can remove its registration without erasing a disk left on the old spoke.
-4. Reapply the tenant's declarative manifests and restore persistent data from backup. For a surviving PaaS router, run `paas scale APP COUNT` or apply the saved application manifest to replace missing replicas. If the router was lost, deploy from the saved image and configuration and verify the new URL. The kit stores guest disks on their original spoke. Recreation provides a fresh guest, and the backup provides the data.
-5. Once the old spoke has zero registered guests, remove its stale membership on the main PC if it still appears.
+### Spoke atau disknya hilang permanen
+
+1. Isolasi spoke lama sebelum membersihkan registrasi. Pastikan VM tetap mati atau laptop terputus dari jaringan underlay. Jika laptop WireGuard hilang, cabut akses peer dari PC utama dengan `sudo ./cluster.sh host remote del HOST_ID`. Catat layanan terdampak, alamat, dan cadangan yang tersedia.
+2. Tambahkan spoke pengganti sesuai bagian 1 dan pastikan kapasitasnya cukup. Jika router PaaS masih berjalan di spoke lain, periksa apakah trafik mencapai replika yang tersisa. Jika router ikut berhenti, rencanakan deploy ulang router dan konfirmasi URL kampus yang baru.
+3. Dengan persetujuan tenant terdampak, hapus catatan container atau stack yang hilang melalui portal CaaS. Kemudian hapus catatan container host melalui menu **Container hosts**. Lakukan penonaktifan akibat insiden setelah spoke diisolasi dan cadangan diperiksa. Skrip scale-down terverifikasi membutuhkan host yang masih dapat dijangkau. Untuk VM IaaS biasa, hapus registrasi VM yang hilang lewat Cloud API atau portal provider saat siap melakukan pemulihan. Pastikan job Cloud selesai. Menghapus VM tamu yang tidak dapat dijangkau dapat menghapus registrasinya sementara disknya masih tertinggal pada spoke lama.
+4. Terapkan ulang manifest deklaratif tenant dan pulihkan data persisten dari cadangan. Jika router PaaS masih berjalan, jalankan `paas scale APP COUNT` atau terapkan manifest aplikasi yang tersimpan untuk mengganti replika yang hilang. Jika router hilang, deploy dari image dan konfigurasi yang tersimpan, lalu verifikasi URL baru. Disk VM tamu disimpan pada spoke asal. Pembuatan ulang menghasilkan VM baru, dan datanya dipulihkan dari cadangan.
+5. Setelah jumlah VM tamu yang terdaftar pada spoke lama mencapai nol, hapus keanggotaannya dari PC utama jika masih muncul.
 
    ```bash
    sudo ./cluster.sh hubctl node del hv102
    ```
 
-6. If the original laptop later returns, keep its old spoke VM fenced until it has been rebuilt or the retired guest disks have been handled. Rejoin with an unused spoke identity while the replacement is active. A WireGuard peer that was revoked needs a freshly exported bundle before it can reconnect.
-7. Verify that the replacement is `Ready`, the expected guest and container counts match, each PaaS replica runs on a distinct spoke, and the campus endpoint works. Record the recovery time and the final URL.
+6. Jika laptop lama kembali, pertahankan isolasi VM spoke lama sampai VM tersebut dibangun ulang atau disk VM tamu lama selesai ditangani. Gunakan identitas spoke yang belum terpakai untuk bergabung kembali selama pengganti masih aktif. Peer WireGuard yang sudah dicabut memerlukan bundel ekspor baru untuk tersambung kembali.
+7. Pastikan pengganti berstatus `Ready`, jumlah VM tamu dan container sesuai harapan, replika PaaS berjalan pada spoke berbeda, dan endpoint kampus berfungsi. Catat waktu pemulihan dan URL akhir.
 
-## 6. Validate the runbook
+## 6. Menguji panduan operasional
 
-- **Scale-down rehearsal.** In a disposable tenant, create two container hosts and put a workload on one. Verify plan mode lists only the empty host as a candidate. Apply to the empty host and verify that its VM is gone. Apply to the occupied host and verify that the command exits with an error. A volume on a test host should also prevent deletion.
-- **Rejoin rehearsal.** With a disposable guest on a test spoke, stop that spoke from its owning PC. Wait for `NotReady` on the main PC. Start the same spoke and verify the original guest and endpoint return. Record the before and after state. Keep the hub running.
-- **Replacement rehearsal.** Use expendable data on a separate test spoke and practice the permanently lost procedure with a spare spoke. Verify the rebuilt app and restored data before retiring the original test resources.
+- **Simulasi scale-down.** Pada tenant uji sementara, buat dua container host dan tempatkan beban kerja pada salah satunya. Pastikan mode pemeriksaan hanya menandai host kosong sebagai kandidat. Hapus kandidat dan pastikan VM-nya hilang. Coba hapus host yang masih terpakai dan pastikan perintah menghasilkan error. Keberadaan volume pada host uji juga harus mencegah penghapusan.
+- **Simulasi penggabungan kembali.** Buat VM tamu uji sementara pada spoke uji, lalu hentikan spoke dari PC tempatnya berjalan. Dari PC utama, tunggu status `NotReady`. Nyalakan spoke yang sama dan pastikan VM tamu serta endpoint semula kembali tersedia. Catat kondisi sebelum dan sesudah uji. Biarkan hub tetap berjalan.
+- **Simulasi penggantian.** Gunakan data yang boleh dihapus pada spoke uji terpisah. Praktikkan pemulihan kehilangan permanen dengan spoke cadangan. Verifikasi aplikasi hasil deploy ulang dan data yang dipulihkan sebelum menonaktifkan sumber daya uji yang lama.

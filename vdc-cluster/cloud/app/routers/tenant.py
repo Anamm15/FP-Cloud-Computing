@@ -171,10 +171,20 @@ def get_vm(v: Vm = Depends(my_vm), s: Session = Depends(get_session)):
 @router.delete("/vms/{name}", response_model=Accepted, status_code=202, tags=[PROV],
                summary="Delete one of my VMs (its address is released)")
 def delete_vm(v: Vm = Depends(my_vm), c: Caller = Depends(consumer), s: Session = Depends(get_session)):
+    return queue_delete_vm(v, c, s)
+
+
+@router.delete("/vms/{name}/verified", response_model=Accepted, status_code=202, tags=[PROV],
+               summary="Delete a VM only after its node confirms removal")
+def delete_vm_verified(v: Vm = Depends(my_vm), c: Caller = Depends(consumer), s: Session = Depends(get_session)):
+    return queue_delete_vm(v, c, s, verified=True)
+
+
+def queue_delete_vm(v, c, s, verified=False):
     if v.status == "deleting":
         raise HTTPException(409, f"{v.name} is already being deleted")
     v.status = "deleting"; s.add(v); s.commit()
-    j = enqueue(s, c, "vm.delete", v.name, tasks.delete_vm, tenant_id=c.tenant.id, name=v.name)
+    j = enqueue(s, c, "vm.delete", v.name, tasks.delete_vm, tenant_id=c.tenant.id, name=v.name, verified=verified)
     audit(s, c, "vm.delete", v.name, "accepted", f"job {j.id}")
     return Accepted(job=j.id, status_url=f"/tenant/jobs/{j.id}")
 

@@ -53,13 +53,13 @@ def attach_new_fip(tenant, name):
     return fip
 
 
-def delete_vm(name):
+def delete_vm(name, verified=False):
     with Session(engine) as s:
         rec = s.get(Vm, name)
         try:
-            hub_vms.delete(name=name)
+            hub_vms.delete(name=name, verified=verified)
         except LabError as e:
-            if "no guest" not in str(e):           # already gone on the hub: just drop the record
+            if verified or "no guest" not in str(e):
                 if rec:
                     rec.status, rec.error = "error", f"delete failed: {e}"[:300]; s.add(rec); s.commit()
                 raise

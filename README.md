@@ -243,6 +243,8 @@ read -rp 'URL portal consumer: ' portal_url
 iac-lab/paas/.venv/bin/python iac-lab/paas/server.py --public-url "$portal_url"
 ```
 
+Deploy PaaS mengaktifkan autoscaling sesuai konfigurasi provider. Deploy pertama oleh admin tenant menyiapkan akun worker, dan pelanggan mengambil hasil load test lewat CLI. [Panduan autoscaling dari klien](iac-lab/paas/README.md#autoscaling-berbasis-rps)
+
 **Terminal portal di laptop hub.** Hentikan portal Fase 3 dengan `Ctrl+C`, lalu jalankan kembali dengan add-on PaaS dan konfigurasi meter yang sama.
 
 ```bash

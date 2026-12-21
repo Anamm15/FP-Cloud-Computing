@@ -24,6 +24,7 @@ class FakeHub:
         self.pool = [f"10.28.84.{i}" for i in range(200, 204)]
         self.policies = {}             # tenant -> placement policy
         self.placements = {}           # guest -> "hubctl vm placement" text
+        self.fail_verified_delete = False
         self.sched_mode = "shadow"
         self.plugins = ["firstfit", "spread"]
 
@@ -255,9 +256,11 @@ class FakeHub:
                                      f"PLUGIN /etc/lab/scheduler.d/{pol}.sh\nCHOICE {node}\n"
                                      f"RANK {node} 80.0 mem=60 cpu=50 spread=100\nPLACE {node} builtin\n")
             return ""
-        if a[:2] == ["vm", "del"]:
+        if a[:2] in (["vm", "del"], ["vm", "del-verified"]):
             if a[2] not in self.vms:
                 raise labhub.LabError(f"no guest {a[2]}")
+            if a[1] == "del-verified" and self.fail_verified_delete:
+                raise labhub.LabError("node could not confirm guest removal")
             del self.vms[a[2]]; self.prune(); return ""
         if a[:2] in (["vm", "start"], ["vm", "stop"], ["vm", "reboot"]):
             if a[2] not in self.vms:

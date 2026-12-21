@@ -18,6 +18,8 @@ CLI pelanggan menyediakan operasi berikut.
 | `deploy` | Membuat aplikasi dari image atau memperbarui aplikasi yang sudah ada dengan tetap mempertahankan URL-nya. |
 | `storage create` | Menyiapkan satu container PostgreSQL di jaringan internal tenant. Nama yang sama memakai kembali container dan kredensialnya. |
 | `scale` | Mengubah jumlah replika sesuai kapasitas host fisik dan kuota tenant. |
+| `autoscale status/events` | Melihat kebijakan yang aktif, RPS, serta riwayat replika dan container host. |
+| `autoscale disable/enable` | Menjeda atau mengaktifkan kembali autoscaling dengan kebijakan provider. |
 | `env` | Mengubah satu variabel lingkungan dan menerapkan perubahan ke replika. |
 | `list`, `logs` | Menampilkan status, URL, image, dan penempatan replika dalam JSON, atau membaca log router dan replika aktif. |
 | `delete` | Menghapus container aplikasi dan membebaskan port kampus. VM container host dapat dipakai kembali. |
@@ -50,55 +52,67 @@ Port PostgreSQL tersedia melalui alamat internal tenant. Rollout, scale, atau pe
 
 ## Autoscaling berbasis RPS
 
-Provider menjalankan satu proses `autoscaler.py` per aplikasi dengan akun consumer tenant aplikasi. Loop membaca penghitung kumulatif `stub_status` dari port loopback di dalam router Nginx. RPS dihitung dari selisih jumlah request dan waktu antar-sampel. Loop mengurangi satu request scrape miliknya. Probe HTTP internal lain yang mengenai router juga tercatat pada penghitung Nginx. [Dokumentasi Nginx stub_status](https://nginx.org/en/docs/http/ngx_http_stub_status_module.html)
+Autoscaling aktif secara bawaan setelah `paas deploy` berhasil. Jika tenant belum punya akun worker, deploy pertama oleh admin tenant akan membuatnya. Deploy dari akun anggota tetap berhasil dan memberi pesan jika worker masih perlu disiapkan. Worker berjalan di layanan PaaS dan tetap aktif setelah pelanggan logout. Aplikasi yang sebelumnya belum ikut autoscaling akan didaftarkan pada deploy berikutnya.
 
-Secara default loop mengambil sampel setiap 10 detik, menambah satu replika setelah dua sampel berturut-turut di atas 30 RPS, dan mengurangi satu replika setelah tiga sampel di bawah 10 RPS. Batas default adalah 1–2 replika dan cooldown 60 detik setelah percobaan scaling. Sampel pertama dan sampel setelah router restart hanya menjadi pembanding. Jalankan `python iac-lab/paas/autoscaler.py --help` untuk melihat pengaturannya.
+### Konfigurasi provider
 
-Scale-up memakai penempatan PaaS lintas host fisik dan menunggu replika baru lolos pemeriksaan HTTP sebelum memasukkannya ke router. Scale-down memeriksa replika yang akan dipertahankan, mengalihkan request baru, lalu menunggu koneksi lama selesai sebelum menghapus replika. Setelah itu loop hanya memeriksa host yang ditinggalkan replika tadi. Jika inventaris CaaS kosong, loop meminta penghapusan lewat operasi `verify_empty=true` yang sama dengan prosedur scale-down manual. CaaS memverifikasi container dan volume Docker sebelum menghapus VM. [Runbook scale-down](../../provider/runbook.md#3-scale-down-an-empty-container-host)
+[`autoscale.json`](autoscale.json) menentukan satu kebijakan untuk semua aplikasi yang ikut autoscaling. Ubah file ini dan restart API PaaS untuk menerapkan kebijakan baru, atau pilih file lain dengan `--autoscale-config`.
 
-### Uji autoscaling di vdc-cluster
+| Parameter | Bawaan | Fungsi |
+| --- | --- | --- |
+| `min_replicas`, `max_replicas` | `1`, `2` | Batas bawah dan atas jumlah replika. |
+| `up_rps`, `down_rps` | `30`, `10` | Tambah replika saat RPS di atas ambang naik, kurangi saat di bawah ambang turun. |
+| `up_windows`, `down_windows` | `2`, `3` | Jumlah sampel berturut-turut untuk memicu perubahan. |
+| `interval` | `10` detik | Jeda antara sampel router. |
+| `cooldown` | `60` detik | Jeda sebelum autoscaler boleh mengubah replika lagi setelah percobaan scaling. |
 
-1. **Siapkan tenant uji.** Gunakan spoke `Ready` pada dua host fisik dan kuota dua VM container host. Jalankan provider PaaS dan CaaS versi terbaru. Dari CLI consumer, deploy aplikasi uji dengan satu replika. Gunakan tenant yang hanya punya satu host awal jika ingin membuktikan penambahan VM, karena PaaS akan menggunakan kembali host siap pakai yang sudah tersedia. Untuk menguji SaaS, gunakan [alur deploy VDC Notes](../../application/README.md#6-tutorial-deploy-ke-cloud-sendiri-vdc-paas) dengan satu replika dan ganti nama aplikasi pada langkah berikut. Jika aplikasinya sudah ada, jalankan deploy ulang dengan image aktif untuk memasang konfigurasi metrik pada router.
+Scale-up memakai penempatan PaaS lintas host fisik. Scale-down menunggu router menyelesaikan koneksi lama sebelum menghapus replika. Host yang ditinggalkan diperiksa melalui operasi `verify_empty=true` bila inventaris CaaS kosong. [Runbook scale-down](../../provider/runbook.md#3-scale-down-an-empty-container-host)
 
-   ```bash
-   paas deploy scale-demo nginx:alpine --replicas 1
-   paas list scale-demo
-   ```
+### Penyimpanan akun worker
 
-2. **Jalankan loop di host provider dari root repo.** Gunakan kredensial tenant uji pada `VDC_USER` dan `VDC_PASS`. `VDC_PORTAL` menunjuk ke origin CaaS atau portal yang meneruskan add-on CaaS.
+PaaS menyimpan status aktif/nonaktif setiap aplikasi pada `.autoscale-state.json` dan kredensial worker yang dibuat otomatis pada `.autoscale-state.accounts.json` dengan mode `0600`. Gunakan `--autoscale-state /path/ke/state.json` untuk memilih direktori persisten lain yang bisa ditulis proses PaaS. Riwayat sampling menyimpan sampai 720 event per aplikasi di memori. Ekspor bukti uji sebelum restart atau sebelum kebijakan dinonaktifkan.
 
-   ```bash
-   export VDC_API=http://127.0.0.1:36100
-   export VDC_PORTAL=http://127.0.0.1:8091
-   export VDC_USER='<username-consumer>'
-   read -rsp 'Password tenant: ' VDC_PASS; printf '\n'
-   export VDC_PASS
+Provider juga bisa memakai akun worker yang telah disiapkan melalui `--autoscale-accounts /path/ke/accounts.json` atau `PAAS_AUTOSCALE_ACCOUNTS`. Simpan password pada file mode `0600`. Path `password_file` dihitung dari direktori JSON.
 
-   iac-lab/paas/.venv/bin/python iac-lab/paas/autoscaler.py scale-demo \
-     --min-replicas 1 --max-replicas 2 --up-rps 20 --down-rps 5 \
-     --interval 5 --up-windows 2 --down-windows 3 --cooldown 20 \
-     | tee autoscale-test.jsonl
-   ```
+```json
+{
+  "tenant-paas": {
+    "username": "autoscale-tenant-paas",
+    "password_file": "tenant-paas.password"
+  }
+}
+```
 
-3. **Berikan beban dari PC kampus yang bisa membuka URL aplikasi.** Biarkan loop merekam beberapa sampel awal dengan satu replika terlebih dahulu. Jalankan `ab` pada URL aplikasi uji. Untuk VDC Notes, ganti `scale-demo` dengan nama aplikasi SaaS.
+### Uji autoscaling di vdc-cluster dari klien
 
-   ```bash
-   url=$(paas list scale-demo | jq -er '.[0].url')
-   ab -t 180 -n 1000000 -c 8 -l "$url/"
-   paas list scale-demo | jq '.[0] | {url, replicas}'
-   ```
+Siapkan tenant uji yang mempunyai kuota dua container host. Untuk membuktikan penambahan dan penghapusan host, mulai ketika tenant baru memakai satu host. Dari PC kampus, gunakan CLI terbaru yang diunduh dari portal dan login sebagai admin tenant jika ini aktivasi pertama.
 
-   Cari dua sampel di atas 20 RPS dan event `scaled` dengan `replicas: 2`. `paas list` harus menunjukkan dua replika `running` pada host fisik berbeda dengan URL yang sama. Penyiapan host baru dapat memerlukan beberapa menit. [Dokumentasi ApacheBench](https://httpd.apache.org/docs/2.4/programs/ab.html)
+```bash
+paas deploy scale-demo nginx:alpine --replicas 1
+paas autoscale status scale-demo
+url=$(paas list scale-demo | jq -er '.[0].url')
+curl -fsS "$url/"
+```
 
-4. **Hentikan beban dan verifikasi scale-down.** Biarkan loop berjalan hingga cooldown selesai dan tercatat tiga sampel di bawah 5 RPS. Event `scaled` berikutnya harus menunjukkan satu replika. Jika host yang ditinggalkan kosong dan lolos verifikasi, event `host-removal-complete` menunjukkan jumlah host yang berkurang. Konfirmasi perubahan pada inventaris *Container hosts* dan VM tenant, lalu cek `curl -fsS "$url/"`. Untuk SaaS, cek juga `curl -fsS "$url/health"`. Jika host masih menjalankan workload lain, jumlah host tetap. Jika tercatat `host-removal-failed`, periksa job CaaS dan ikuti prosedur pada runbook.
+Jika VDC Notes sudah berjalan pada tenant uji, gunakan nama aplikasinya sebagai pengganti `scale-demo`. Tunggu beberapa sampel idle, lalu beri beban ke URL aplikasi.
 
-5. **Simpan hasil uji.** Setelah kedua transisi tercatat, hentikan loop dengan Ctrl+C. Log JSONL berisi waktu, RPS, replika, dan jumlah container host. Buat CSV untuk membandingkan ketiga metrik itu dari sampel yang sama.
+```bash
+ab -t 180 -n 1000000 -c 8 -l "$url/" | tee ab-test.txt
+```
 
-   ```bash
-   { printf 'time,rps,replicas,container_hosts\n'
-     jq -r 'select(.event == "sample") | [.time, .rps, .replicas, .container_hosts] | @csv' autoscale-test.jsonl
-   } > autoscale-test.csv
-   ```
+Dari terminal klien lain, pantau `paas autoscale status scale-demo` dan lihat riwayat lewat `paas autoscale events scale-demo`. Dengan konfigurasi bawaan, cari event `scaled` dengan dua replika setelah dua sampel di atas 30 RPS. Setelah beban berhenti, tunggu cooldown dan tiga sampel di bawah 10 RPS. Cari event `scaled` dengan satu replika dan, jika host kedua kosong dan lolos verifikasi CaaS, `host-removal-complete` dengan satu host. URL harus tetap merespons HTTP 200. Simpan ringkasan ApacheBench dan data berikut untuk grafik. [Dokumentasi ApacheBench](https://httpd.apache.org/docs/2.4/programs/ab.html)
+
+```bash
+paas autoscale events scale-demo > autoscale-test.json
+{
+  printf 'time,rps,replicas,container_hosts\n'
+  jq -r '.[] | select(.event == "sample") |
+    [.time, .rps, .replicas, .container_hosts] | @csv' autoscale-test.json
+} > autoscale-test.csv
+curl -fsS "$url/"
+```
+
+Gunakan `paas autoscale disable scale-demo` untuk kembali mengatur replika secara manual. Pilihan ini bertahan saat redeploy dan restart, dan dapat diaktifkan kembali dengan `paas autoscale enable scale-demo`. `paas delete` menghapus status autoscaling aplikasi.
 
 ## Metering PaaS dan SaaS
 
