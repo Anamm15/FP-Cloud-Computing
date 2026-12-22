@@ -27,7 +27,7 @@ jobs:
     outputs:
       plan_artifact: ${{ steps.upload.outputs.artifact-id }}
     env:
-      PHASE6_DIR: iac-lab/paas
+      PHASE6_DIR: paas
       VDC_API: ${{ vars.VDC_API }}
       VDC_PORTAL: ${{ vars.VDC_PORTAL }}
       VDC_USER: ${{ secrets.VDC_USER }}
@@ -41,17 +41,17 @@ jobs:
           "$RUNNER_TEMP/paas-venv/bin/python" -m pip install -r "$PHASE6_DIR/requirements.txt"
           echo "$RUNNER_TEMP/paas-venv/bin" >> "$GITHUB_PATH"
       - name: Check playbook syntax
-        run: ansible-playbook --syntax-check "$PHASE6_DIR/site.yml"
+        run: ansible-playbook --syntax-check "$PHASE6_DIR/deploy/site.yml"
       - name: Plan infrastructure and applications
         if: github.event_name == 'pull_request'
         run: |
           result=0
           {
             echo '### vdc.py plan'
-            python iac-lab/vdc.py plan -f "$PHASE6_DIR/tenant.yaml" || result=1
+            python cloud2023/iac-lab/vdc.py plan -f "$PHASE6_DIR/deploy/tenant.yaml" || result=1
             echo
             echo '### ansible-playbook --check --diff'
-            ansible-playbook "$PHASE6_DIR/site.yml" --check --diff || result=1
+            ansible-playbook "$PHASE6_DIR/deploy/site.yml" --check --diff || result=1
           } > "$RUNNER_TEMP/paas-plan.raw" 2>&1
 
           python - "$RUNNER_TEMP" <<'PY'
@@ -82,14 +82,14 @@ jobs:
       - name: Apply infrastructure and applications
         if: github.event_name != 'pull_request'
         run: |
-          python iac-lab/vdc.py apply -y -f "$PHASE6_DIR/tenant.yaml"
-          ansible-playbook "$PHASE6_DIR/site.yml"
+          python cloud2023/iac-lab/vdc.py apply -y -f "$PHASE6_DIR/deploy/tenant.yaml"
+          ansible-playbook "$PHASE6_DIR/deploy/site.yml"
       - name: Verify idempotence
         if: github.event_name != 'pull_request'
         run: |
-          python iac-lab/vdc.py plan -f "$PHASE6_DIR/tenant.yaml" | tee "$RUNNER_TEMP/vdc-plan.txt"
+          python cloud2023/iac-lab/vdc.py plan -f "$PHASE6_DIR/deploy/tenant.yaml" | tee "$RUNNER_TEMP/vdc-plan.txt"
           grep -Fxq 'no changes: the tenant matches the file' "$RUNNER_TEMP/vdc-plan.txt"
-          ansible-playbook "$PHASE6_DIR/site.yml" | tee "$RUNNER_TEMP/paas-idempotence.txt"
+          ansible-playbook "$PHASE6_DIR/deploy/site.yml" | tee "$RUNNER_TEMP/paas-idempotence.txt"
           grep -Eq 'changed=0([[:space:]]|$)' "$RUNNER_TEMP/paas-idempotence.txt"
           if grep -Eq 'changed=[1-9]' "$RUNNER_TEMP/paas-idempotence.txt"; then
             exit 1
@@ -97,7 +97,7 @@ jobs:
       - name: Test two replicas and campus access
         if: github.event_name != 'pull_request'
         run: |
-          python "$PHASE6_DIR/controller.py" list demo > "$RUNNER_TEMP/paas-demo.json"
+          python "$PHASE6_DIR/controller/controller.py" list demo > "$RUNNER_TEMP/paas-demo.json"
           url=$(python - "$RUNNER_TEMP/paas-demo.json" <<'PY'
           import json
           import sys

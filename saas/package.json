@@ -1,0 +1,37 @@
+{
+  "name": "vdc-notes",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@12.29.0",
+  "description": "Multi-tenant notes SaaS for the VDC PaaS (Phase 7, P4)",
+  "scripts": {
+    "dev": "next dev -p 8080",
+    "build": "next build",
+    "start": "next start -p 8080",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "jose": "^6.3.1",
+    "next": "^16.5.2",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "^16.5.2",
+    "pg-mem": "^3.0.14",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
+  }
+}

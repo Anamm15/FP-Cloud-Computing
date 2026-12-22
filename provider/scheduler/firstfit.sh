@@ -1,0 +1,1 @@
+../../cloud2023/vdc-cluster/hub/rootfs/etc/lab/scheduler.d/firstfit.sh

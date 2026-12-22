@@ -1,0 +1,22 @@
+---
+- name: Reconcile the sample application on the tenant's PaaS
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Plan or apply the application manifest
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../controller/controller.py"
+          - "{{ 'plan' if ansible_check_mode else 'apply' }}"
+          - --file
+          - "{{ playbook_dir }}/apps.yml"
+      check_mode: false
+      register: paas_result
+      changed_when: paas_result.rc == 0 and (paas_result.stdout | from_json).changed
+      failed_when: paas_result.rc != 0
+
+    - name: Show the planned or applied operations
+      ansible.builtin.debug:
+        var: (paas_result.stdout | from_json).actions

@@ -1,0 +1,125 @@
+{
+  "api": "http://127.0.0.1:36100",
+  "interval_minutes": 5,
+  "duration_interval_seconds": 15,
+  "db": "state/meter-idr.db",
+  "metrics": [
+    {
+      "name": "disk",
+      "label": "Disk, allocated",
+      "description": "allocated catalog VM disk, including stopped VMs",
+      "source": "vm",
+      "value": "disk_gb",
+      "when": "always",
+      "kind": "gauge",
+      "per": "month",
+      "unit": "GB-month",
+      "price": 100
+    },
+    {
+      "name": "tunnels",
+      "label": "Public tunnels",
+      "description": "each open Cloudflare tunnel, billed to its tenant",
+      "source": "tunnels",
+      "kind": "duration",
+      "per": "hour",
+      "unit": "tunnel-hour",
+      "price": 10
+    },
+    {
+      "name": "container-vcpu",
+      "label": "Container vCPU",
+      "description": "managed container service, per allocated vCPU while Docker reports it running",
+      "source": "command",
+      "command": "python3 ../../cloud2023/vdc-containers/examples/containers.py cpu_seconds",
+      "kind": "duration",
+      "per": "hour",
+      "unit": "vCPU-hour",
+      "price": 25
+    },
+    {
+      "name": "paas-app-hours",
+      "label": "PaaS app runtime",
+      "description": "one active application when its router and at least one replica are running",
+      "source": "command",
+      "command": "python3 examples/paas_saas.py app-hours",
+      "kind": "gauge",
+      "unit": "app-hour",
+      "price": 5
+    },
+    {
+      "name": "paas-requests",
+      "label": "PaaS HTTP requests",
+      "description": "HTTP requests received by the application's public router",
+      "source": "command",
+      "command": "python3 examples/paas_saas.py app-requests",
+      "kind": "counter",
+      "unit": "request",
+      "price": 0.001
+    },
+    {
+      "name": "saas-customer-requests",
+      "label": "SaaS customer activity",
+      "description": "authenticated Notes requests per customer (usage report; billed by the SaaS owner)",
+      "source": "command",
+      "command": "python3 examples/paas_saas.py saas-requests",
+      "kind": "counter",
+      "unit": "request",
+      "price": 0
+    },
+    {
+      "name": "saas-customer-notes",
+      "label": "SaaS customer notes",
+      "description": "notes held per customer over time (usage report; billed by the SaaS owner)",
+      "source": "command",
+      "command": "python3 examples/paas_saas.py saas-notes",
+      "kind": "gauge",
+      "unit": "note-hour",
+      "price": 0
+    },
+    {
+      "name": "saas-customer-storage",
+      "label": "SaaS customer storage",
+      "description": "UTF-8 bytes in note titles and bodies per customer over time (usage report; billed by the SaaS owner)",
+      "source": "command",
+      "command": "python3 examples/paas_saas.py saas-storage",
+      "kind": "gauge",
+      "unit": "byte-hour",
+      "price": 0
+    },
+    {
+      "name": "internet",
+      "label": "Internet access",
+      "description": "a tenant whose guests may reach the internet",
+      "source": "tenant",
+      "value": "internet",
+      "kind": "gauge",
+      "per": "hour",
+      "unit": "tenant-hour",
+      "price": 2
+    },
+    {
+      "name": "accounts",
+      "label": "Accounts",
+      "description": "each user account of a tenant; a custom metric from examples/accounts.py",
+      "source": "command",
+      "command": "python3 examples/accounts.py",
+      "kind": "gauge",
+      "per": "month",
+      "unit": "account-month",
+      "price": 1.0,
+      "enabled": false
+    },
+    {
+      "name": "traffic",
+      "label": "Network traffic",
+      "description": "GB received and sent by each VM; a custom metric from the cluster's command line (examples/traffic.sh)",
+      "source": "command",
+      "command": "sh examples/traffic.sh /path/to/vdc-cluster",
+      "kind": "amount",
+      "unit": "GB",
+      "price": 0.05,
+      "enabled": false
+    }
+  ]
+}
