@@ -1,70 +1,70 @@
-# Runbook node provider
+# Provider node runbook
 
-Gunakan PC utama untuk mengelola hub dan layanan provider. Kelola daya VM spoke dari PC tempat VM tersebut berjalan. Saat melakukan pemeliharaan, catat tenant, spoke, nama VM tamu, ID job, dan waktu tindakan. Nama pada perintah di bawah adalah contoh.
+Use the main PC to manage the hub and the provider services. Control the power of a spoke VM from the PC it runs on. During maintenance, record the tenant, spoke, guest VM names, job IDs, and the time of each action. The names in the commands below are examples.
 
-Perintah `./cluster.sh` dijalankan dari `cloud2023/vdc-cluster/` di PC utama, atau dari folder hasil ekstrak bundel di laptop lain. Perintah lain dijalankan dari root repo.
+`./cluster.sh` commands are run from `cloud2023/vdc-cluster/` on the main PC, or from the folder where the bundle was extracted on the other laptops. All other commands are run from the repository root.
 
-## Prosedur
+## Procedures
 
-| Situasi | Runbook |
+| Situation | Runbook |
 | --- | --- |
-| Menambah laptop atau spoke | [Tambah laptop](runbooks/add-laptop.md) |
-| Mengeluarkan laptop, sementara atau permanen | [Keluarkan laptop](runbooks/remove-laptop.md) |
-| Laptop mati, putus, atau hilang | [Pulihkan laptop](runbooks/recover-laptop.md) |
-| Pelanggan baru | [Onboarding tenant](runbooks/onboard-tenant.md) |
-| Mencatat pemakaian dan memeriksa tagihan | [Metering dan billing](runbooks/metering-billing.md) |
+| Adding a laptop or a spoke | [Add a laptop](runbooks/add-laptop.md) |
+| Taking a laptop out, temporarily or permanently | [Remove a laptop](runbooks/remove-laptop.md) |
+| A laptop is off, disconnected, or lost | [Recover a laptop](runbooks/recover-laptop.md) |
+| A new customer | [Onboard a tenant](runbooks/onboard-tenant.md) |
+| Recording usage and checking invoices | [Metering and billing](runbooks/metering-billing.md) |
 
 <a id="3-scale-down-an-empty-container-host"></a>
 
-## Mekanisme utama: scale-down
+## Main mechanism: scale-down
 
-Scale-down berjalan bertingkat, dari workload ke mesin.
+Scale-down works in stages, from the workload to the machine.
 
-1. **Replika.** Autoscaler PaaS mengurangi replika saat RPS rendah. Untuk workload lain, tenant menghapus container atau stack.
-2. **Container host.** Worker di Container API menghapus VM container host yang kosong selama 30 detik. Ia lebih dulu memeriksa seluruh container dan volume Docker lewat SSH, lalu menunggu spoke mengonfirmasi VM dan disknya terhapus.
-3. **Spoke atau laptop.** Dilakukan manual oleh operator setelah tidak ada VM tamu.
+1. **Replicas.** The PaaS autoscaler removes replicas when RPS is low. For other workloads, the tenant deletes the containers or stacks.
+2. **Container hosts.** A worker in the Container API deletes a container host VM that has been empty for 30 seconds. It first checks every Docker container and volume over SSH, then waits for the spoke to confirm that the VM and its disk are gone.
+3. **Spokes or laptops.** Done by hand by the operator once no guest VMs are left.
 
-Untuk membebaskan satu container host segera, dengan token provider atau tenant di `TOKEN`:
+To release one container host right away, with a provider or tenant token in `TOKEN`:
 
 ```bash
-./provider/scale-down/scale-down.sh --tenant tenant-a                          # lihat kandidat
-./provider/scale-down/scale-down.sh --tenant tenant-a --apply ctr-tenant-a-2   # verifikasi, lalu hapus VM
+./provider/scale-down/scale-down.sh --tenant tenant-a                          # show the candidates
+./provider/scale-down/scale-down.sh --tenant tenant-a --apply ctr-tenant-a-2   # verify, then delete the VM
 ```
 
-Aturan yang tidak boleh dilewati:
+Rules that must not be skipped:
 
-- Router, container yang berhenti, stack, dan volume Docker tetap menahan host. Konfirmasi isi volume dengan tenant sebelum mencadangkan atau menghapusnya.
-- Penghapusan terverifikasi menghapus seluruh disk VM.
-- Host berstatus `error` berarti penghapusan sudah diminta tetapi tidak terkonfirmasi. Periksa job CaaS, job Cloud API, dan spoke sebelum mencoba lagi.
+- Routers, stopped containers, stacks, and Docker volumes keep the host alive. Confirm a volume's contents with the tenant before backing it up or deleting it.
+- A verified deletion removes the whole VM disk.
+- A host with status `error` means the deletion was requested but not confirmed. Check the CaaS job, the Cloud API job, and the spoke before trying again.
 
-[Mekanisme, parameter, gangguan, dan cara mengujinya](scale-down/README.md)
+[Mechanism, parameters, problems, and how to test it](scale-down/README.md)
 
 <a id="5-unplanned-loss-and-recovery"></a>
 
-## Mekanisme utama: recovery
+## Main mechanism: recovery
 
-Disk VM tamu tersimpan di spoke asalnya dan cluster tidak punya shared storage. Pemulihan berarti membangun ulang VM di spoke lain dengan identitas yang sama, lalu memulihkan data dari cadangan.
+A guest VM's disk is stored on its own spoke and the cluster has no shared storage. Recovery means rebuilding the VM on another spoke with the same identity, then restoring the data from a backup.
 
-1. **Deteksi.** Hub menandai spoke `NotReady` setelah tiga heartbeat hilang (sekitar 30 detik).
-2. **Masa tunggu.** `failover.py` menunggu `grace_seconds` (300 detik jika tidak diatur, 60 detik di `recovery.example.yaml`). Jika spoke kembali, VM tamu asli hidup lagi beserta disknya.
-3. **Pengaman.** Evakuasi ditahan jika terlalu banyak spoke putus bersamaan, karena penyebabnya lebih mungkin hub atau jaringan.
-4. **Rebuild.** VM dibuat ulang di spoke `Ready` dengan nama, alamat, campus port, dan floating IP yang sama. PaaS dan PostgreSQL-nya dipulihkan dari inventaris dan dump terakhir yang valid.
-5. **Fencing.** Saat spoke lama kembali, salinan VM yang sudah digantikan dihentikan. Disknya disimpan.
+1. **Detection.** The hub marks a spoke `NotReady` after three missed heartbeats (about 30 seconds).
+2. **Grace period.** `failover.py` waits for `grace_seconds` (300 seconds if not set, 60 seconds in `recovery.example.yaml`). If the spoke comes back, the original guest VMs are live again with their disks.
+3. **Safeguard.** Evacuation is held if too many spokes are cut off at the same time, because the cause is more likely the hub or the network.
+4. **Rebuild.** The VMs are recreated on a `Ready` spoke with the same name, address, campus ports, and floating IP. The PaaS and its PostgreSQL are recovered from the inventory and the latest valid dump.
+5. **Fencing.** When the old spoke comes back, copies of VMs that have been replaced are stopped. Their disks are kept.
 
-Siapkan `recovery.yaml` sekali, sesuai [persiapan](recovery/README.md#3-persiapan-sekali-di-laptop-hub-dari-root-repo). Jalankan pengawas di PC utama dan biarkan aktif selama cluster dipakai:
+Prepare `recovery.yaml` once, following the [preparation steps](recovery/README.md#3-preparation-once-on-the-hub-laptop-from-the-repository-root). Run the watcher on the main PC and leave it on while the cluster is in use:
 
 ```bash
 export VDC_API=http://127.0.0.1:36100 VDC_USER=admin
-read -rsp 'Password provider: ' VDC_PASS; printf '\n'; export VDC_PASS
-cloud2023/iac-lab/.venv/bin/python provider/recovery/failover.py status        # hanya membaca
+read -rsp 'Provider password: ' VDC_PASS; printf '\n'; export VDC_PASS
+cloud2023/iac-lab/.venv/bin/python provider/recovery/failover.py status        # read only
 sudo --preserve-env=VDC_API,VDC_USER,VDC_PASS \
   cloud2023/iac-lab/.venv/bin/python provider/recovery/failover.py watch
 ```
 
-| Kondisi | Tindakan |
+| Condition | Action |
 | --- | --- |
-| Koneksi putus sebentar | Pertahankan disk dan registrasi. [Pulihkan spoke yang sama](runbooks/recover-laptop.md#laptop-masih-bisa-dipulihkan). |
-| Laptop atau disk hilang permanen | [Isolasi spoke lama, lalu bangun ulang](runbooks/recover-laptop.md#laptop-atau-disknya-hilang-permanen). |
-| Pengawas mati atau tenant memakai kebijakan `wait` | Ikuti langkah manual di [runbook pemulihan](runbooks/recover-laptop.md). |
+| A short loss of connection | Keep the disks and registrations. [Recover the same spoke](runbooks/recover-laptop.md#the-laptop-can-still-be-recovered). |
+| The laptop or its disk is permanently lost | [Isolate the old spoke, then rebuild](runbooks/recover-laptop.md#the-laptop-or-its-disk-is-permanently-lost). |
+| The watcher is off, or the tenant uses the `wait` policy | Follow the manual steps in the [recovery runbook](runbooks/recover-laptop.md). |
 
-[Persiapan, kebijakan per tenant, RTO dan RPO, serta batasan](recovery/README.md)
+[Preparation, policies per tenant, RTO and RPO, and limitations](recovery/README.md)

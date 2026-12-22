@@ -1,46 +1,46 @@
-# Runbook: menambah laptop atau spoke
+# Runbook: adding a laptop or a spoke
 
-Perintah di PC utama dijalankan dari `cloud2023/vdc-cluster/`. Perintah di laptop baru dijalankan dari folder hasil ekstrak bundel.
+Commands on the main PC are run from `cloud2023/vdc-cluster/`. Commands on the new laptop are run from the folder where the bundle was extracted.
 
-## Menambah spoke pada host yang sudah terdaftar
+## Adding a spoke on a host that is already registered
 
 ```bash
 sudo ./cluster.sh spoke add 1
 ```
 
-PC utama dapat menjalankan beberapa VM spoke.
+The main PC can run several spoke VMs.
 
-## Menambah laptop baru
+## Adding a new laptop
 
-Laptop memerlukan nested KVM. Pilih ID host yang belum dipakai (2–254).
+The laptop needs nested KVM. Choose a host ID that is not in use (2–254).
 
-### Lewat WireGuard (Wi-Fi atau jaringan kampus)
+### Over WireGuard (Wi-Fi or the campus network)
 
-Laptop baru harus bisa menjangkau UDP `45820` di PC utama dan memiliki `wireguard-tools`.
+The new laptop must be able to reach UDP `45820` on the main PC and have `wireguard-tools`.
 
-1. **PC utama.** Buat bundel khusus untuk laptop itu. Contoh ini memakai ID 3.
+1. **Main PC.** Make a bundle just for that laptop. This example uses ID 3.
 
    ```bash
    sudo ./cluster.sh host export vdc-host-pc3.tar --remote 3
    ```
 
-2. Salin bundel secara privat. Isinya join token, kunci SSH lab, dan kunci WireGuard. Jangan commit ke Git.
-3. **Laptop baru.** Ekstrak, inisialisasi, dan jalankan spoke.
+2. Copy the bundle privately. It contains the join token, the lab SSH key, and the WireGuard key. Do not commit it to Git.
+3. **New laptop.** Extract it, initialize, and start the spoke.
 
    ```bash
    mkdir vdc-cluster && tar xf vdc-host-pc3.tar -C vdc-cluster && cd vdc-cluster
-   sudo ./cluster.sh host init 3 --wg <ip_hub>
+   sudo ./cluster.sh host init 3 --wg <hub_ip>
    sudo ./cluster.sh net-up
    sudo ./cluster.sh mtu-check
    sudo ./cluster.sh spoke add 1
-   sudo ./cluster.sh autostart on     # opsional: spoke kembali setelah laptop reboot
+   sudo ./cluster.sh autostart on     # optional: the spoke comes back after a laptop reboot
    ```
 
-[Panduan host jarak jauh](../../cloud2023/vdc-cluster/README-remote-autostart.md)
+[Remote host guide](../../cloud2023/vdc-cluster/README-remote-autostart.md)
 
-### Lewat kabel
+### By cable
 
-Gunakan switch atau VLAN khusus cluster dan antarmuka uplink tanpa alamat IP. Di PC utama jalankan `sudo ./cluster.sh host export`, salin `vdc-host-bundle.tar` secara aman, lalu ekstrak ke direktori kosong di laptop baru. Contoh ini memakai ID 2 dan `enp2s0`.
+Use a switch or VLAN dedicated to the cluster, and an uplink interface without an IP address. On the main PC run `sudo ./cluster.sh host export`, copy `vdc-host-bundle.tar` securely, then extract it into an empty directory on the new laptop. This example uses ID 2 and `enp2s0`.
 
 ```bash
 sudo ./cluster.sh host init 2 enp2s0
@@ -49,17 +49,17 @@ sudo ./cluster.sh mtu-check
 sudo ./cluster.sh spoke add 1
 ```
 
-[Konfigurasi dengan beberapa PC](../../cloud2023/vdc-cluster/README.md#more-than-one-pc)
+[Setups with more than one PC](../../cloud2023/vdc-cluster/README.md#more-than-one-pc)
 
-## Verifikasi
+## Verification
 
-Dari PC utama:
+From the main PC:
 
 ```bash
-sudo ./cluster.sh host remote list     # khusus WireGuard: handshake terbaru
-sudo ./cluster.sh hubctl nodes         # spoke baru harus Ready
+sudo ./cluster.sh host remote list     # WireGuard only: latest handshake
+sudo ./cluster.sh hubctl nodes         # the new spoke must be Ready
 ```
 
-Periksa sisa RAM. Jika perlu membuktikan penempatan dan konektivitas tenant, buat VM tamu uji lewat portal atau Cloud API, lalu hapus melalui jalur yang sama setelah pemeriksaan lulus.
+Check the free RAM. If you need to prove placement and tenant connectivity, create a test guest VM through the portal or the Cloud API, then delete it the same way once the check passes.
 
-Jika handshake tidak muncul, periksa alamat PC utama, isolasi klien pada access point, dan firewall UDP `45820`. Jika handshake ada tetapi `mtu-check` gagal, periksa jalur VXLAN dan MTU sebelum membuat spoke.
+If there is no handshake, check the main PC's address, client isolation on the access point, and the firewall for UDP `45820`. If there is a handshake but `mtu-check` fails, check the VXLAN path and the MTU before you create a spoke.

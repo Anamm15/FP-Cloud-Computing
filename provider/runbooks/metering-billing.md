@@ -1,76 +1,76 @@
-# Runbook: metering dan billing
+# Runbook: metering and billing
 
-Tagihan tenant berasal dari dua meter. Jalankan tepat satu proses untuk masing-masing.
+A tenant's invoice comes from two meters. Run exactly one process of each.
 
-| Meter | Yang dicatat | Tarif | Database |
+| Meter | What it records | Rates | Database |
 | --- | --- | --- | --- |
-| Cloud API (`app.metering`) | jam VM yang berjalan | `price_per_hour` di [`catalog/vm/flavors.json`](../catalog/vm/flavors.json) | `cloud2023/vdc-cluster/state/cloud/cloud.db` |
-| [`vdc_meter.py`](../meter/vdc_meter.py) | disk, tunnel, vCPU container, PaaS, internet | [`meter/metrics.json`](../meter/metrics.json) | `provider/meter/state/meter-idr.db` |
+| Cloud API (`app.metering`) | hours of running VMs | `price_per_hour` in [`catalog/vm/flavors.json`](../catalog/vm/flavors.json) | `cloud2023/vdc-cluster/state/cloud/cloud.db` |
+| [`vdc_meter.py`](../meter/vdc_meter.py) | disk, tunnels, container vCPUs, PaaS, internet | [`meter/metrics.json`](../meter/metrics.json) | `provider/meter/state/meter-idr.db` |
 
-Portal menggabungkan keduanya di halaman **Billing**. Periode tagihan memakai UTC. Rincian setiap tarif ada di [dokumentasi meter](../meter/README.md#billing-and-metering).
+The portal combines both on the **Billing** page. Billing periods use UTC. Each rate is explained in the [meter documentation](../meter/README.md#billing-and-metering).
 
-## Menjalankan meter
+## Running the meters
 
-Perintah dijalankan dari root repo di PC utama.
+Run the commands from the repository root on the main PC.
 
-1. **Meter VM** ikut berjalan bersama Cloud API.
+1. **The VM meter** runs together with the Cloud API.
 
    ```bash
    (cd cloud2023/vdc-cluster && sudo ./cluster.sh cloud start && sudo ./cluster.sh cloud status)
    ```
 
-2. **Portal** harus memakai konfigurasi meter yang sama.
+2. **The portal** must use the same meter configuration.
 
    ```bash
    python3 cloud2023/vdc-portal/portal.py --api http://127.0.0.1:36100 \
-     --public-api http://<ip_hub>:36100 \
+     --public-api http://<hub_ip>:36100 \
      --meter-config provider/meter/metrics.json \
      --addon containers=http://127.0.0.1:8091 \
      --addon paas=http://127.0.0.1:8093
    ```
 
-3. **Meter tambahan.** Buat akun khusus dengan role provider lewat **Accounts → Create account**, misalnya `meter`. Lihat pratinjau dulu, lalu jalankan terus di terminal terpisah.
+3. **The add-on meter.** Create a dedicated account with the provider role under **Accounts → Create account**, for example `meter`. Look at the preview first, then keep the meter running in a separate terminal.
 
    ```bash
    export VDC_METER_USER=meter
-   read -rsp 'Password meter: ' VDC_METER_PASSWORD; printf '\n'; export VDC_METER_PASSWORD
-   python3 provider/meter/vdc_meter.py --check --tenant tenant-a   # tidak menyimpan apa pun
+   read -rsp 'Meter password: ' VDC_METER_PASSWORD; printf '\n'; export VDC_METER_PASSWORD
+   python3 provider/meter/vdc_meter.py --check --tenant tenant-a   # saves nothing
    python3 provider/meter/vdc_meter.py
    ```
 
-   Jalankan saat sumber daya aktif. Start pertama hanya membentuk titik awal dan tidak menagih pemakaian sebelumnya.
+   Run it while the resources are active. The first start only sets a starting point and does not charge for earlier usage.
 
-## Memeriksa tagihan
+## Checking an invoice
 
-1. **Portal.** Buka **Billing → Reports** dan **Invoices** untuk tenant dan periode yang sama.
-2. **Meter tambahan.**
+1. **Portal.** Open **Billing → Reports** and **Invoices** for the same tenant and period.
+2. **Add-on meter.**
 
    ```bash
    python3 provider/meter/vdc_meter.py --report --since 2026-12-01 --until 2027-01-01 --tenant tenant-a
    ```
 
-3. **Meter VM.** Bandingkan dengan `GET /provider/usage?tenant=tenant-a&since=...` di Cloud API.
-4. Cocokkan kuantitas dengan waktu mulai dan berhenti sumber daya, dan periksa log meter untuk interval yang hilang, sebelum invoice dipakai untuk penagihan.
+3. **VM meter.** Compare with `GET /provider/usage?tenant=tenant-a&since=...` on the Cloud API.
+4. Compare the quantities with the start and stop times of the resources, and check the meter's log for missing intervals, before the invoice is used for billing.
 
-Uji penerimaan dengan angka yang diharapkan ada di [billing smoke test](../meter/README.md#billing-smoke-test).
+An acceptance test with the expected amounts is in the [billing smoke test](../meter/README.md#billing-smoke-test).
 
-## Mengubah tarif
+## Changing rates
 
-- **VM:** ubah `price_per_hour` di `flavors.json`. Meter VM membaca berkas itu setiap putaran. Jalankan `./provider/catalog/scripts/apply.sh` dengan token provider agar harga terdaftar di Cloud API ikut berubah.
-- **Meter tambahan:** ubah `price` di `metrics.json`, lalu restart portal **dan** `vdc_meter.py`.
+- **VMs:** change `price_per_hour` in `flavors.json`. The VM meter reads that file every round. Run `./provider/catalog/scripts/apply.sh` with a provider token so that the price registered in the Cloud API changes too.
+- **Add-on meter:** change `price` in `metrics.json`, then restart the portal **and** `vdc_meter.py`.
 
-Pemakaian yang sudah tercatat tetap memakai harga lama.
+Usage that has already been recorded keeps the old price.
 
-## Tagihan pelanggan SaaS
+## Billing SaaS customers
 
-Provider mencatat pemakaian per pelanggan VDC Notes dengan tarif Rp0. Pemilik SaaS menagih pelanggannya lewat proses meter terpisah dengan `provider/meter/saas-billing.json`. [Panduan metering PaaS dan SaaS](../meter/README.md#uji-metering-paas-dan-saas)
+The provider records usage per VDC Notes customer at a rate of Rp0. The SaaS owner bills their customers through a separate meter process with `provider/meter/saas-billing.json`. [PaaS and SaaS metering guide](../meter/README.md#testing-paas-and-saas-metering)
 
-## Jika pemakaian tidak muncul
+## If usage does not appear
 
-| Gejala | Periksa |
+| Symptom | Check |
 | --- | --- |
-| Jam VM kosong | `cluster.sh cloud status`, dan apakah flavor VM ada di `flavors.json` |
-| Metrik tambahan kosong | proses `vdc_meter.py` berjalan, dan portal memakai `--meter-config` yang sama |
-| `login ... refused` atau `needs a provider account` | nama, password, dan role akun meter |
-| Hanya vCPU container yang kosong | Container API di `127.0.0.1:8091`, atau set `VDC_CONTAINERS` |
-| Hanya pelanggan SaaS yang kosong | `VDC_SAAS_METER_CONFIG` dan berkas `METRICS_TOKEN` |
+| No VM hours | `cluster.sh cloud status`, and whether the VM's flavor is in `flavors.json` |
+| No add-on metrics | the `vdc_meter.py` process is running, and the portal uses the same `--meter-config` |
+| `login ... refused` or `needs a provider account` | the meter account's name, password, and role |
+| Only container vCPUs are missing | the Container API at `127.0.0.1:8091`, or set `VDC_CONTAINERS` |
+| Only SaaS customers are missing | `VDC_SAAS_METER_CONFIG` and the `METRICS_TOKEN` file |

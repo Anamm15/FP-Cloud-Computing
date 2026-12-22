@@ -1,57 +1,57 @@
-# Panduan CI/CD SaaS VDC Notes
+# VDC Notes SaaS CI/CD Guide
 
-Panduan ini menjelaskan pipeline aplikasi VDC Notes: dari `git push` sampai aplikasi berjalan di produksi, tanpa ada orang yang mengetik perintah deploy. Pipeline memenuhi bagian **CI/CD → Application pipeline** di dokumen final project. Ia memakai alat yang sama dengan contoh `iac-lab`, dengan cara yang sama: sebagai **tenant**, lewat CLI `paas` yang memanggil API PaaS di portal.
+This guide explains the VDC Notes application pipeline: from `git push` until the application runs in production, without anyone typing a deploy command. The pipeline meets the **CI/CD → Application pipeline** part of the final project document. It uses the same tools as the `iac-lab` examples, in the same way: as a **tenant**, through the `paas` CLI that calls the PaaS API on the portal.
 
-Pipeline ini milik repo SaaS **vdc-notes** (`github.com/Anamm15/vdc-notes`), terpisah dari repo provider `FP-awan-petir`. Dokumen FP memang menyebutnya *SaaS repo*.
+This pipeline belongs to the SaaS repository **vdc-notes** (`github.com/Anamm15/vdc-notes`), separate from the provider repository `FP-awan-petir`. The FP document calls it the *SaaS repo*.
 
-| File | Isi |
+| File | Contents |
 | --- | --- |
-| [`.github/workflows/ci-cd.yml`](../.github/workflows/ci-cd.yml) | definisi pipeline GitHub Actions |
-| [`deploy/release.sh`](release.sh) | satu rilis ke satu aplikasi PaaS: bootstrap, rolling update, smoke test, rollback |
-| [`deploy/test_release.py`](test_release.py) | tes `release.sh` dengan `paas` dan `curl` tiruan (ikut dijalankan pipeline) |
-| [`deploy/deploy.sh`](deploy.sh) | deploy manual pertama (penerimaan Fase 7 poin 1), sebelum pipeline aktif |
+| [`.github/workflows/ci-cd.yml`](../.github/workflows/ci-cd.yml) | the GitHub Actions pipeline definition |
+| [`deploy/release.sh`](release.sh) | one release to one PaaS application: bootstrap, rolling update, smoke test, rollback |
+| [`deploy/test_release.py`](test_release.py) | tests of `release.sh` with a fake `paas` and `curl` (also run by the pipeline) |
+| [`deploy/deploy.sh`](deploy.sh) | the first manual deployment (Phase 7 point 1 acceptance), before the pipeline is active |
 
-## 1. Alur pipeline
+## 1. Pipeline flow
 
 ```
-push ke main
+push to main
   │
-  ├─ 1. test        GitHub-hosted: lint, type check, unit test, tes release.sh ── gagal → berhenti, produksi tidak berubah
+  ├─ 1. test        GitHub-hosted: lint, type check, unit tests, release.sh tests ── failure → stop, production unchanged
   │
-  ├─ 2. publish     runner kampus: docker build . → ghcr.io/<owner>/vdc-notes/saas:<commit-sha>
-  │                 cek image bisa di-pull tanpa login (seperti container host)
+  ├─ 2. publish     campus runner: docker build . → ghcr.io/<owner>/vdc-notes/saas:<commit-sha>
+  │                 check that the image can be pulled without a login (like the container hosts do)
   │
-  ├─ 3. staging     release.sh saas-staging <image>   → paas deploy saas-staging, smoke test /health dan /login
+  ├─ 3. staging     release.sh saas-staging <image>   → paas deploy saas-staging, smoke test /health and /login
   │
   └─ 4. production  release.sh saas <image>           → paas deploy saas (rolling update), smoke test
-                    smoke test gagal → deploy image sebelumnya lagi (rollback), run tetap merah
+                    smoke test fails → deploy the previous image again (rollback), the run stays red
 ```
 
-Pemetaan ke persyaratan dokumen FP:
+How it maps to the requirements of the FP document:
 
-| Persyaratan FP | Implementasi |
+| FP requirement | Implementation |
 | --- | --- |
-| Test: lint dan unit test, kegagalan menghentikan pipeline | job `test`: `pnpm lint`, `pnpm typecheck`, `pnpm test` (16 tes: isolasi tenant, akun, validasi, metering), tes `release.sh`. Job lain bergantung padanya (`needs`). |
-| Build dan push image `saas:<commit-sha>` | job `publish` di runner kampus, push ke GHCR memakai `GITHUB_TOKEN` (`packages: write`). Rerun memakai tag yang sudah ada. |
-| Deploy ke staging (`deploy saas-staging saas:<sha>`) + smoke test health dan satu halaman nyata | job `staging`: `paas deploy saas-staging …`, lalu `GET /health` dan `GET /login` harus HTTP 200. |
-| Deploy ke produksi (`deploy saas saas:<sha>`) sebagai rolling update | job `production`: `paas deploy saas …` dengan jumlah replika yang sedang aktif. PaaS mengganti replika satu per satu, jadi aplikasi tetap melayani. |
-| Smoke test produksi gagal → deploy tag sebelumnya (rollback) | `release.sh` mencatat image aktif sebelum rollout. Jika rollout atau smoke test gagal, image itu di-deploy lagi dan dicek ulang. |
-| Secret: akun tenant khusus pipeline, login setiap run | secret `VDC_USER`/`VDC_PASS` di GitHub Environments. `release.sh` mengunduh CLI `paas` dan login ulang di setiap job, karena token hanya berlaku 8 jam. |
-| Image di-pull container host lewat internet tenant | job `publish` gagal jika package GHCR tidak bisa di-pull secara anonim. |
+| Test: lint and unit tests, a failure stops the pipeline | the `test` job: `pnpm lint`, `pnpm typecheck`, `pnpm test` (16 tests: tenant isolation, accounts, validation, metering), and the `release.sh` tests. The other jobs depend on it (`needs`). |
+| Build and push the image `saas:<commit-sha>` | the `publish` job on the campus runner pushes to GHCR with `GITHUB_TOKEN` (`packages: write`). A rerun uses the existing tag. |
+| Deploy to staging (`deploy saas-staging saas:<sha>`) + smoke test of health and one real page | the `staging` job: `paas deploy saas-staging …`, then `GET /health` and `GET /login` must return HTTP 200. |
+| Deploy to production (`deploy saas saas:<sha>`) as a rolling update | the `production` job: `paas deploy saas …` with the number of replicas currently active. The PaaS replaces the replicas one by one, so the application keeps serving. |
+| Production smoke test fails → deploy the previous tag (rollback) | `release.sh` records the active image before the rollout. If the rollout or the smoke test fails, that image is deployed again and checked again. |
+| Secrets: a tenant account just for the pipeline, a login on every run | the secrets `VDC_USER`/`VDC_PASS` in GitHub Environments. `release.sh` downloads the `paas` CLI and logs in again in every job, because a token is only valid for 8 hours. |
+| Container hosts pull the image over the tenant's internet | the `publish` job fails if the GHCR package cannot be pulled anonymously. |
 
-### Apa yang dicek smoke test
+### What the smoke test checks
 
-Smoke test mengulang sampai `SMOKE_TRIES` kali (bawaan 12 × 5 detik), karena router butuh waktu sebentar setelah rollout. Smoke test lulus jika semua syarat ini terpenuhi:
+The smoke test retries up to `SMOKE_TRIES` times (12 × 5 seconds by default), because the router needs a moment after a rollout. It passes when all of these conditions are met:
 
-1. `paas list APP`: **setiap** replika `running` dengan image yang dirilis, URL aplikasi tidak berubah, dan di produksi replika berada di host fisik berbeda (`REQUIRE_SPREAD`).
-2. `GET <url>/health` → 200. Endpoint ini menjalankan query ke PostgreSQL, jadi koneksi database ikut teruji.
-3. `GET <url>/login` → 200, sebagai halaman nyata yang dirender Next.js.
+1. `paas list APP`: **every** replica is `running` with the released image, the application's URL has not changed, and in production the replicas are on different physical hosts (`REQUIRE_SPREAD`).
+2. `GET <url>/health` → 200. This endpoint runs a query on PostgreSQL, so the database connection is tested too.
+3. `GET <url>/login` → 200, as a real page rendered by Next.js.
 
-### Rilis pertama dari tenant kosong
+### The first release from an empty tenant
 
-Jika aplikasi belum ada, `release.sh` membuat storage PostgreSQL (`notes-stage` untuk staging, `notes` untuk produksi) lewat `paas storage create`, lalu deploy dengan `SESSION_SECRET` dan `METRICS_TOKEN` dari secret GitHub, lengkap dengan jumlah replika awal. Rilis berikutnya memakai storage, env, dan jumlah replika yang sedang aktif. Image yang sama dirilis lagi berarti **tidak ada perubahan** (`nothing to do`).
+If the application does not exist yet, `release.sh` creates the PostgreSQL storage (`notes-stage` for staging, `notes` for production) with `paas storage create`, then deploys with `SESSION_SECRET` and `METRICS_TOKEN` from the GitHub secrets, including the initial number of replicas. Later releases use the storage, env, and number of replicas that are currently active. Releasing the same image again means **no change** (`nothing to do`).
 
-Dengan begitu, SaaS bisa dibangun ulang dari tenant kosong dengan **satu perintah**, sesuai aturan 3 FP:
+This way the SaaS can be rebuilt from an empty tenant with **one command**, as FP rule 3 requires:
 
 ```bash
 VDC_PORTAL=http://<lab-pc>:8080 VDC_USER=... VDC_PASS=... \
@@ -59,123 +59,123 @@ SESSION_SECRET=... METRICS_TOKEN=... \
   bash deploy/release.sh saas ghcr.io/<owner>/vdc-notes/saas:<sha>
 ```
 
-## 2. Setup sekali
+## 2. One-time setup
 
-### 2.1 Runner self-hosted di PC kampus
+### 2.1 A self-hosted runner on a campus PC
 
-Pakai PC kampus **di luar cluster** yang bisa menjangkau portal (`http://<lab-pc>:8080`), URL aplikasi di campus port, GitHub, dan GHCR.
+Use a campus PC **outside the cluster** that can reach the portal (`http://<lab-pc>:8080`), the application URLs on their campus ports, GitHub, and GHCR.
 
-Runner GitHub terdaftar **per repo**. Runner `vdc` yang sudah melayani `FP-awan-petir` (pipeline PaaS atau iac-lab) tidak otomatis melayani `vdc-notes`. Daftarkan runner kedua di PC yang sama. Skrip iac-lab mendukung ini lewat `VDC_RUNNER_DIR`.
+GitHub runners are registered **per repository**. A `vdc` runner that already serves `FP-awan-petir` (the PaaS or iac-lab pipeline) does not automatically serve `vdc-notes`. Register a second runner on the same PC. The iac-lab script supports this through `VDC_RUNNER_DIR`.
 
-1. Di GitHub, buka **vdc-notes → Settings → Actions → Runners → New self-hosted runner**, lalu salin token-nya (berlaku 1 jam). Perlu akses admin ke repo `vdc-notes`.
-2. Pasang runner dengan skrip dari repo provider. Skrip ini memberi label `vdc` dan menjalankan runner sebagai service. Contoh di bawah dijalankan dari root clone `vdc-notes`, dengan clone `FP-awan-petir` berada di sebelahnya (`../FP-awan-petir`). Jika letaknya lain, sesuaikan path skripnya saja. `VDC_RUNNER_DIR` adalah folder instalasi runner, boleh di mana saja selama berbeda dari folder runner `FP-awan-petir`:
+1. On GitHub, open **vdc-notes → Settings → Actions → Runners → New self-hosted runner**, then copy the token (valid for 1 hour). This needs admin access to the `vdc-notes` repository.
+2. Install the runner with the script from the provider repository. The script gives it the label `vdc` and runs it as a service. The example below is run from the root of a `vdc-notes` clone, with a clone of `FP-awan-petir` next to it (`../FP-awan-petir`). If it is somewhere else, only change the path of the script. `VDC_RUNNER_DIR` is the runner's installation folder, which can be anywhere as long as it differs from the `FP-awan-petir` runner's folder:
 
    ```bash
    export VDC_RUNNER_DIR="$HOME/actions-runner-vdc-notes"
    bash ../FP-awan-petir/iac-lab/ex4-cicd/runner/setup-runner.sh https://github.com/Anamm15/vdc-notes <TOKEN> vdc-notes-runner
    ```
 
-3. Pasang Docker untuk akun runner, lalu restart service runner supaya grup barunya terbaca:
+3. Install Docker for the runner's account, then restart the runner service so that it picks up the new group:
 
    ```bash
    sudo apt-get install -y docker.io jq curl python3
    sudo usermod -aG docker "$USER"
-   (cd "$VDC_RUNNER_DIR" && sudo ./svc.sh stop && sudo ./svc.sh start)   # folder runner dari langkah 2
-   docker info --format '{{.ServerVersion}}'      # di sesi login baru: harus mencetak versi, bukan "permission denied"
+   (cd "$VDC_RUNNER_DIR" && sudo ./svc.sh stop && sudo ./svc.sh start)   # the runner folder from step 2
+   docker info --format '{{.ServerVersion}}'      # in a new login session: must print a version, not "permission denied"
    ```
 
-### 2.2 Tenant dan akun pipeline
+### 2.2 The tenant and the pipeline account
 
-- Pakai tenant SaaS, misalnya `tenant-paas`, dan buat **akun consumer khusus pipeline** di portal (**Members**). Jangan memakai akun provider atau akun pribadi.
-- Kapasitas yang dibutuhkan: produksi dua replika di dua host fisik (dua VM `lab-container`), staging satu replika, dua PostgreSQL (`paasdb-notes`, `paasdb-notes-stage`), dan dua campus port untuk router. Jika kuota tidak cukup, staging boleh memakai tenant lain dengan environment terpisah.
-- Internet tenant harus **on**, supaya container host bisa menarik image dari GHCR.
+- Use the SaaS tenant, for example `tenant-paas`, and create a **consumer account just for the pipeline** in the portal (**Members**). Do not use a provider account or a personal account.
+- Capacity needed: production with two replicas on two physical hosts (two `lab-container` VMs), staging with one replica, two PostgreSQL instances (`paasdb-notes`, `paasdb-notes-stage`), and two campus ports for the routers. If the quota is too small, staging may use another tenant with a separate environment.
+- The tenant's internet must be **on**, so that the container hosts can pull images from GHCR.
 
-### 2.3 GitHub Environments, secrets, dan variables
+### 2.3 GitHub Environments, secrets, and variables
 
-Buat dua environment di **Settings → Environments**: `notes-staging` dan `notes-production`. Batasi keduanya ke branch `main` (**Deployment branches → Selected branches → main**). Jangan aktifkan *required reviewers*, karena FP meminta push sampai ke produksi tanpa campur tangan.
+Create two environments in **Settings → Environments**: `notes-staging` and `notes-production`. Restrict both to the `main` branch (**Deployment branches → Selected branches → main**). Do not turn on *required reviewers*, because the FP asks for a push to reach production without intervention.
 
-| Jenis | Nama | Isi | Di mana |
+| Type | Name | Contents | Where |
 | --- | --- | --- | --- |
-| Variable | `PAAS_ENDPOINT` | URL portal yang dijangkau runner, mis. `http://<lab-pc>:8080` | repo atau tiap environment |
-| Secret | `VDC_USER`, `VDC_PASS` | akun consumer pipeline | tiap environment |
-| Secret | `SESSION_SECRET` | `openssl rand -hex 32` (min. 32 karakter, tetap) | tiap environment |
-| Secret | `METRICS_TOKEN` | `openssl rand -hex 32` (dipakai juga oleh meter SaaS P5) | tiap environment |
-| Variable (opsional) | `PRODUCTION_REPLICAS` | replika produksi pada rilis pertama, bawaan `2` | `notes-production` |
-| Variable (opsional) | `STAGING_REPLICAS` | replika staging pada rilis pertama, bawaan `1` | `notes-staging` |
-| Variable (opsional) | `REQUIRE_SPREAD` | `false` jika hanya ada satu host fisik, bawaan `true` | `notes-production` |
-| Variable (opsional) | `ROLLBACK_DRILL_PATH` | hanya untuk latihan rollback (bagian 4) | `notes-production` |
+| Variable | `PAAS_ENDPOINT` | the portal URL the runner can reach, e.g. `http://<lab-pc>:8080` | the repository or each environment |
+| Secret | `VDC_USER`, `VDC_PASS` | the pipeline's consumer account | each environment |
+| Secret | `SESSION_SECRET` | `openssl rand -hex 32` (at least 32 characters, fixed) | each environment |
+| Secret | `METRICS_TOKEN` | `openssl rand -hex 32` (also used by the P5 SaaS meter) | each environment |
+| Variable (optional) | `PRODUCTION_REPLICAS` | production replicas at the first release, `2` by default | `notes-production` |
+| Variable (optional) | `STAGING_REPLICAS` | staging replicas at the first release, `1` by default | `notes-staging` |
+| Variable (optional) | `REQUIRE_SPREAD` | `false` if there is only one physical host, `true` by default | `notes-production` |
+| Variable (optional) | `ROLLBACK_DRILL_PATH` | only for the rollback drill (section 4) | `notes-production` |
 
-Nilai di GitHub hanya dipakai saat rilis pertama (bootstrap). Rilis berikutnya mempertahankan env yang sudah aktif di aplikasi.
+The values on GitHub are only used at the first release (bootstrap). Later releases keep the env that is already active in the application.
 
-**Jika `saas` sudah di-deploy manual sebelum pipeline aktif:** versi lama `deploy/deploy.sh` hanya memasang `SESSION_SECRET`, sehingga endpoint `/api/metrics/usage` untuk meter SaaS (P5) mati (HTTP 404). Pasang `METRICS_TOKEN` sekali dengan nilai yang sama seperti secret GitHub:
+**If `saas` was deployed by hand before the pipeline was active:** the old version of `deploy/deploy.sh` only set `SESSION_SECRET`, so the `/api/metrics/usage` endpoint for the SaaS meter (P5) is off (HTTP 404). Set `METRICS_TOKEN` once, with the same value as the GitHub secret:
 
 ```bash
-metrics_token=$(openssl rand -hex 32); printf '%s\n' "$metrics_token"   # simpan juga ke secret METRICS_TOKEN
-paas env saas METRICS_TOKEN="$metrics_token"                           # rolling restart, data tetap
+metrics_token=$(openssl rand -hex 32); printf '%s\n' "$metrics_token"   # also store it in the METRICS_TOKEN secret
+paas env saas METRICS_TOKEN="$metrics_token"                           # rolling restart, the data stays
 ```
 
-`deploy/deploy.sh` versi sekarang sudah ikut memasang `METRICS_TOKEN` pada deploy pertama dan menyimpannya di `deploy/.secrets/metrics-token`.
+The current version of `deploy/deploy.sh` also sets `METRICS_TOKEN` at the first deployment and stores it in `deploy/.secrets/metrics-token`.
 
-### 2.4 Package GHCR harus publik
+### 2.4 The GHCR package must be public
 
-Container host menarik image **tanpa login**. Push pertama membuat package `vdc-notes/saas` dengan visibilitas privat, sehingga job `publish` berhenti dengan pesan `Container hosts need anonymous pull access`. Buka **GitHub → profil/organisasi → Packages → saas → Package settings → Change visibility → Public**, lalu klik **Re-run failed jobs**.
+The container hosts pull the image **without a login**. The first push creates the `vdc-notes/saas` package with private visibility, so the `publish` job stops with the message `Container hosts need anonymous pull access`. Open **GitHub → profile/organization → Packages → saas → Package settings → Change visibility → Public**, then click **Re-run failed jobs**.
 
-## 3. Menjalankan
+## 3. Running it
 
-**Rilis normal.** Ubah sesuatu di aplikasi, lalu commit dan push ke `main` dari root clone `vdc-notes`:
+**A normal release.** Change something in the application, then commit and push to `main` from the root of the `vdc-notes` clone:
 
 ```bash
 git add src/app/page.tsx
-git commit -m "SaaS: ubah teks halaman depan"
+git commit -m "SaaS: change the landing page text"
 git push origin main
 ```
 
-Buka **vdc-notes → Actions → CI/CD**. Run yang berhasil menampilkan empat job hijau: `test` → `publish` → `staging` → `production`. Ringkasan run (**Summary**) mencantumkan image yang dirilis, URL aplikasi, dan hasil smoke test.
+Open **vdc-notes → Actions → CI/CD**. A successful run shows four green jobs: `test` → `publish` → `staging` → `production`. The run's **Summary** lists the released image, the application URL, and the smoke test results.
 
-Untuk memeriksa produksi dari klien kampus:
+To check production from a campus client:
 
 ```bash
 paas list saas | jq '.[0] | {url, replicas: [.replicas[] | {image, state, physical_host_id}]}'
 ```
 
-Tag image di setiap replika harus sama dengan SHA commit yang baru di-push (`git rev-parse HEAD`).
+The image tag on every replica must match the SHA of the commit you just pushed (`git rev-parse HEAD`).
 
-**Pull request** ke `main` hanya menjalankan job `test`, tanpa build dan tanpa deploy. Jadi kode yang gagal tes ketahuan sebelum di-merge.
+**Pull requests** to `main` only run the `test` job, with no build and no deployment. Code that fails the tests is therefore caught before it is merged.
 
-**Setelah pipeline aktif, jangan menjalankan `paas deploy saas …` dari laptop.** Produksi hanya berubah lewat pipeline. Simpan kredensial akun pipeline hanya di GitHub Environments.
+**Once the pipeline is active, do not run `paas deploy saas …` from a laptop.** Production changes only through the pipeline. Keep the pipeline account's credentials in GitHub Environments only.
 
 ## 4. Rollback
 
-**Otomatis.** Jika rollout produksi atau smoke test-nya gagal, `release.sh` men-deploy image yang aktif sebelum rilis, lalu memeriksanya lagi. Log menampilkan `release <sha-baru> failed, rolling back to <sha-lama>`, dan run tetap **merah** supaya rilis yang bermasalah terlihat. Staging tidak di-rollback: kegagalan staging menghentikan pipeline sebelum produksi tersentuh.
+**Automatic.** If the production rollout or its smoke test fails, `release.sh` deploys the image that was active before the release, then checks it again. The log shows `release <new-sha> failed, rolling back to <old-sha>`, and the run stays **red** so that the faulty release is visible. Staging is not rolled back: a staging failure stops the pipeline before production is touched.
 
-**Latihan rollback tanpa merusak kode.** Isi variable `ROLLBACK_DRILL_PATH` di environment `notes-production` dengan path yang tidak ada, misalnya `/rollback-drill`. Smoke test produksi akan mendapat 404 untuk path itu, sehingga rilis baru dianggap gagal dan di-rollback, sementara staging tetap lulus. Push satu commit kecil, amati log rollback, lalu **hapus variable itu** lagi.
+**A rollback drill without breaking the code.** Set the `ROLLBACK_DRILL_PATH` variable in the `notes-production` environment to a path that does not exist, for example `/rollback-drill`. The production smoke test will get a 404 for that path, so the new release counts as failed and is rolled back, while staging still passes. Push a small commit, watch the rollback log, then **delete the variable** again.
 
-**Manual ke tag tertentu.** Buka **Actions → CI/CD → Run workflow**, pilih branch `main`, lalu isi `image` dengan tag yang masih sehat, misalnya `ghcr.io/anamm15/vdc-notes/saas:<sha-lama>`. Job `redeploy` men-deploy image itu ke produksi dengan rolling update dan smoke test yang sama. Biarkan `image` kosong untuk membangun dan merilis commit terbaru dari awal.
+**Manual, to a specific tag.** Open **Actions → CI/CD → Run workflow**, choose the `main` branch, then set `image` to a tag that still works, for example `ghcr.io/anamm15/vdc-notes/saas:<old-sha>`. The `redeploy` job deploys that image to production with the same rolling update and smoke test. Leave `image` empty to build and release the latest commit from scratch.
 
-## 5. Bukti untuk D4 dan demo
+## 5. Evidence for D4 and the demo
 
-D4 meminta *pipeline runs for one commit that reached production and one stopped by a failing test*.
+D4 asks for *pipeline runs for one commit that reached production and one stopped by a failing test*.
 
-1. **Commit yang sampai produksi.** Push perubahan satu baris, misalnya teks di `src/app/page.tsx`. Simpan URL run dengan empat job hijau, output `paas list saas` yang menunjukkan tag SHA tersebut, dan screenshot halaman yang sudah berubah.
-2. **Commit yang dihentikan tes gagal.** Buat tes yang sengaja salah, lalu push ke `main`:
+1. **A commit that reached production.** Push a one-line change, for example a text in `src/app/page.tsx`. Save the URL of the run with four green jobs, the output of `paas list saas` showing that SHA tag, and a screenshot of the changed page.
+2. **A commit stopped by a failing test.** Make a test wrong on purpose, then push to `main`:
 
    ```bash
-   sed -i 's/email: "alice@example.test",/email: "salah@example.test",/' tests/validation.test.ts
-   git diff --stat                     # harus: 1 file, 1 baris diubah
-   git commit -am "SaaS: tes sengaja gagal (bukti D4)"
+   sed -i 's/email: "alice@example.test",/email: "wrong@example.test",/' tests/validation.test.ts
+   git diff --stat                     # must be: 1 file, 1 line changed
+   git commit -am "SaaS: deliberately failing test (D4 evidence)"
    git push origin main
    ```
 
-   Simpan URL run: `test` merah, sedangkan `publish`, `staging`, dan `production` dilewati (*skipped*). Pastikan `paas list saas` masih menunjukkan SHA sebelumnya. Setelah itu pulihkan dengan `git revert --no-edit HEAD && git push origin main`. Revert ini adalah rilis yang lulus lagi.
-3. (Opsional) **Rollback**: run dari latihan di bagian 4, dengan log `rolling back to …`.
+   Save the run's URL: `test` is red, while `publish`, `staging`, and `production` are *skipped*. Make sure `paas list saas` still shows the previous SHA. Then restore the test with `git revert --no-edit HEAD && git push origin main`. This revert is a release that passes again.
+3. (Optional) **Rollback**: the run from the drill in section 4, with the log line `rolling back to …`.
 
-Simpan semuanya di folder `evidence/` repo provider `FP-awan-petir` (URL run, log yang diunduh dari tiap job, output `paas list`).
+Save everything in the `evidence/` folder of the provider repository `FP-awan-petir` (run URLs, logs downloaded from each job, `paas list` output).
 
-**Saat demo (bagian PaaS, 5 menit):** push perubahan satu baris seperti langkah 1, lalu tampilkan halaman Actions sampai job `production` hijau. Setelah itu muat ulang URL aplikasi. Dengan runner yang sudah siap, rilis memakan waktu beberapa menit (build image, lalu dua rollout dan smoke test), jadi mulai push lebih awal dalam sesi demo.
+**During the demo (the PaaS part, 5 minutes):** push a one-line change as in step 1, then show the Actions page until the `production` job is green. After that, reload the application's URL. With a runner that is ready, a release takes a few minutes (an image build, then two rollouts and smoke tests), so push early in the demo session.
 
-## 6. Tes lokal
+## 6. Local tests
 
-Jalankan dari root repo `vdc-notes`. Perintahnya sama dengan job `test`:
+Run these from the root of the `vdc-notes` repository. The commands are the same as in the `test` job:
 
 ```bash
 pnpm install --frozen-lockfile
@@ -183,23 +183,23 @@ pnpm lint && pnpm typecheck && pnpm test
 python3 -m unittest discover -s deploy -p 'test_*.py' -v
 ```
 
-`test_release.py` menguji `release.sh` tanpa cluster: bootstrap dari tenant kosong, rolling update yang mempertahankan URL, env, dan replika, image yang sama tidak mengubah apa pun, rollback saat smoke test gagal, latihan rollback, staging yang tidak di-rollback, serta penolakan secret dan referensi image yang salah.
+`test_release.py` tests `release.sh` without a cluster: the bootstrap from an empty tenant, a rolling update that keeps the URL, env, and replicas, the same image changing nothing, the rollback when the smoke test fails, the rollback drill, staging not being rolled back, and the rejection of wrong secrets and image references.
 
-## 7. Hubungan dengan pipeline lain
+## 7. How it relates to the other pipelines
 
-- **Pipeline infrastruktur PaaS** ([`paas-infra.yml` di repo FP-awan-petir](https://github.com/Anamm15/FP-awan-petir/blob/main/.github/workflows/paas-infra.yml)) mengelola tenant dan PaaS-nya secara deklaratif: `vdc.py plan` dan `ansible-playbook --check` di pull request, apply saat merge, dan cek idempoten (`changed=0`). Pipeline SaaS ini berjalan di atas PaaS tersebut dan tidak menyentuh infrastruktur.
-- **Template repo pelanggan** ([`iac-lab/paas/customer`](https://github.com/Anamm15/FP-awan-petir/tree/main/iac-lab/paas/customer)) adalah contoh yang lebih sederhana untuk aplikasi pelanggan lain. Pipeline ini mengikuti pola yang sama, ditambah job staging terpisah, smoke test berulang, dan rollback di `release.sh`.
+- **The PaaS infrastructure pipeline** ([`paas-infra.yml` in the FP-awan-petir repository](https://github.com/Anamm15/FP-awan-petir/blob/main/.github/workflows/paas-infra.yml)) manages the tenant and its PaaS declaratively: `vdc.py plan` and `ansible-playbook --check` on pull requests, apply on merge, and an idempotence check (`changed=0`). This SaaS pipeline runs on top of that PaaS and does not touch the infrastructure.
+- **The customer repository template** ([`iac-lab/paas/customer`](https://github.com/Anamm15/FP-awan-petir/tree/main/iac-lab/paas/customer)) is a simpler example for other customer applications. This pipeline follows the same pattern, with a separate staging job, repeated smoke tests, and the rollback in `release.sh` added.
 
 ## 8. Troubleshooting
 
-| Gejala | Penyebab | Tindakan |
+| Symptom | Cause | Action |
 | --- | --- | --- |
-| Run tidak muncul setelah push | commit hanya mengubah file `.md` | memang begitu (filter `paths-ignore`). Pakai **Run workflow** jika perlu. |
-| `publish` menunggu terus (*queued*) | tidak ada runner `vdc` yang online **untuk repo vdc-notes** | cek **vdc-notes → Settings → Actions → Runners**, lalu `cd <folder-runner> && sudo ./svc.sh status` di PC runner (folder `VDC_RUNNER_DIR` dari bagian 2.1) |
-| `permission denied … docker.sock` | akun runner belum masuk grup `docker` | bagian 2.1 langkah 3, restart service runner |
-| `Container hosts need anonymous pull access` | package GHCR privat | bagian 2.4 |
-| `needs SESSION_SECRET … for its first deploy` | secret belum diisi di environment | bagian 2.3 |
-| Smoke test: `is not yet fully on <sha>` sampai habis | replika gagal start (image tidak bisa di-pull, crash, RAM 128 MB tidak cukup) atau host fisik kurang untuk `REQUIRE_SPREAD` | `paas logs saas`, `paas list saas`. Cek internet tenant. Dengan satu host fisik, set `REQUIRE_SPREAD=false`. |
-| Smoke test `/health` 503 | PostgreSQL `paasdb-notes` mati | portal CaaS → Containers → `paasdb-notes`, atau `paas storage create notes`. Lihat [README bagian 7](../README.md#7-persistensi-storage). |
-| `The active deployment has mixed revisions` | rollout sebelumnya terhenti di tengah | jalankan **Run workflow** dengan image yang benar supaya semua replika seragam |
-| Login gagal (`401`) | password akun pipeline berubah | perbarui secret `VDC_PASS` di kedua environment |
+| No run appears after a push | the commit only changed `.md` files | this is intended (the `paths-ignore` filter). Use **Run workflow** if needed. |
+| `publish` keeps waiting (*queued*) | no `vdc` runner is online **for the vdc-notes repository** | check **vdc-notes → Settings → Actions → Runners**, then run `cd <runner-folder> && sudo ./svc.sh status` on the runner PC (the `VDC_RUNNER_DIR` folder from section 2.1) |
+| `permission denied … docker.sock` | the runner's account is not in the `docker` group yet | section 2.1 step 3, restart the runner service |
+| `Container hosts need anonymous pull access` | the GHCR package is private | section 2.4 |
+| `needs SESSION_SECRET … for its first deploy` | the secret has not been set in the environment | section 2.3 |
+| Smoke test: `is not yet fully on <sha>` until it gives up | a replica fails to start (the image cannot be pulled, a crash, 128 MB RAM is not enough) or there are too few physical hosts for `REQUIRE_SPREAD` | `paas logs saas`, `paas list saas`. Check the tenant's internet. With one physical host, set `REQUIRE_SPREAD=false`. |
+| Smoke test `/health` 503 | the PostgreSQL instance `paasdb-notes` is down | CaaS portal → Containers → `paasdb-notes`, or `paas storage create notes`. See [README section 7](../README.md#7-storage-persistence). |
+| `The active deployment has mixed revisions` | the previous rollout stopped halfway | use **Run workflow** with the correct image so that all replicas are the same |
+| Login fails (`401`) | the pipeline account's password changed | update the `VDC_PASS` secret in both environments |

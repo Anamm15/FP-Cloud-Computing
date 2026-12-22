@@ -1,88 +1,88 @@
-# Mekanisme scale-down
+# Scale-down mechanism
 
-Scale-down membebaskan sumber daya dari workload sampai VM container host. Kode tidak menghapus spoke atau laptop secara otomatis. Langkah itu manual, lihat [runbook mengeluarkan laptop](../runbooks/remove-laptop.md).
+Scale-down releases resources from the workload up to the container host VM. The code never removes a spoke or a laptop automatically. That step is manual, see the [remove-laptop runbook](../runbooks/remove-laptop.md).
 
 ```text
-RPS turun ──▶ replika PaaS dikurangi ──▶ container host kosong ──▶ VM container host dihapus
-             (autoscaler PaaS)            (worker CaaS mengamati)    (Cloud API + konfirmasi spoke)
+RPS drops ──▶ fewer PaaS replicas ──▶ empty container host ──▶ container host VM deleted
+              (PaaS autoscaler)        (watched by the CaaS worker)  (Cloud API + spoke confirmation)
 ```
 
-| Tingkat | Kode | Pemicu |
+| Level | Code | Trigger |
 | --- | --- | --- |
-| Replika | [`paas/autoscaler/autoscaler.py`](../../paas/autoscaler/autoscaler.py), [`autoscale.json`](../../paas/autoscaler/autoscale.json) | RPS rendah |
-| Container host, otomatis | `scale_down_once` dan `job_delete_host` di [`vdc_containers.py`](../../cloud2023/vdc-containers/vdc_containers.py) | host kosong melewati masa idle |
-| Container host, manual | [`scale-down.sh`](scale-down.sh) | operator |
-| Penghapusan terverifikasi | [`routers/caas.py`](../../cloud2023/vdc-cluster/cloud/app/routers/caas.py) di Cloud API | permintaan dari dua jalur di atas |
+| Replicas | [`paas/autoscaler/autoscaler.py`](../../paas/autoscaler/autoscaler.py), [`autoscale.json`](../../paas/autoscaler/autoscale.json) | low RPS |
+| Container host, automatic | `scale_down_once` and `job_delete_host` in [`vdc_containers.py`](../../cloud2023/vdc-containers/vdc_containers.py) | a host stays empty past the idle time |
+| Container host, manual | [`scale-down.sh`](scale-down.sh) | the operator |
+| Verified deletion | [`routers/caas.py`](../../cloud2023/vdc-cluster/cloud/app/routers/caas.py) in the Cloud API | a request from either of the two paths above |
 
-## 1. Replika PaaS
+## 1. PaaS replicas
 
-Konfigurasi saat ini di `autoscale.json`:
+The current configuration in `autoscale.json`:
 
-| Parameter | Nilai | Arti untuk scale-down |
+| Parameter | Value | Meaning for scale-down |
 | --- | --- | --- |
-| `min_replicas` / `max_replicas` | 1 / 3 | replika tidak turun di bawah 1 |
-| `down_rps` | 5 | dihitung rendah saat RPS di bawah nilai ini |
-| `interval` × `down_windows` | 10 detik × 3 | harus rendah pada tiga sampel berturut-turut |
-| `cooldown` | 60 detik | jeda antarperubahan replika |
+| `min_replicas` / `max_replicas` | 1 / 3 | replicas never go below 1 |
+| `down_rps` | 5 | load counts as low when RPS is below this value |
+| `interval` × `down_windows` | 10 seconds × 3 | load must be low for three samples in a row |
+| `cooldown` | 60 seconds | pause between replica changes |
 
-Autoscaler memeriksa kesehatan replika yang dipertahankan, lalu menunggu router menyelesaikan koneksi lama sebelum menghapus replika. Jika scale-down otomatis CaaS aktif, penghapusan host diserahkan ke CaaS. Jika tidak, autoscaler sendiri meminta penghapusan terverifikasi untuk host yang ditinggalkan.
+The autoscaler checks the health of the replicas it keeps, then waits for the router to finish old connections before it deletes a replica. If automatic CaaS scale-down is on, removing the host is left to the CaaS. Otherwise the autoscaler itself requests a verified deletion of the host it vacated.
 
-## 2. Container host kosong, otomatis
+## 2. Empty container hosts, automatic
 
-1. Setiap 30 detik, CaaS mencari host `ready` tanpa container atau stack terdaftar. Saat pertama terlihat kosong, CaaS mencatat waktu mulai idle. Host harus kosong setidaknya 30 detik sejak saat itu, jadi biasanya 30–60 detik sebelum permintaan penghapusan. Penempatan workload baru mereset waktu tersebut.
-2. Setelah waktunya lewat, CaaS memeriksa ulang inventaris di bawah kunci penempatan tenant dan menandai host `deleting`. Job memeriksa seluruh container Docker, termasuk yang berhenti atau dibuat langsung, dan semua volume Docker melalui SSH. Cloud API kemudian mencocokkan nama, tenant, IP, dan flavor host dengan registry CaaS dan VM aktif.
-3. CaaS meminta penghapusan VM **terverifikasi**. Job berstatus `finished` setelah spoke mengonfirmasi penghapusan domain libvirt dan disk, job Cloud selesai, dan catatan host terhapus. Periksa hasilnya di tab **Container hosts**, inventaris VM, dan log job `host-delete-…`.
+1. Every 30 seconds, the CaaS looks for `ready` hosts with no registered container or stack. When it first sees a host empty, it records the start of the idle time. The host must stay empty for at least 30 seconds from then on, so deletion is usually requested after 30–60 seconds. Placing a new workload resets this time.
+2. When the time is up, the CaaS checks the inventory again under the tenant's placement lock and marks the host `deleting`. Over SSH, the job checks every Docker container, including stopped ones and ones created directly, and every Docker volume. The Cloud API then matches the host's name, tenant, IP, and flavor against the CaaS registry and the active VMs.
+3. The CaaS requests a **verified** VM deletion. The job becomes `finished` after the spoke confirms that the libvirt domain and disk are gone, the Cloud job is complete, and the host record is deleted. Check the result in the **Container hosts** tab, the VM inventory, and the `host-delete-…` job log.
 
-Router, container yang berhenti, dan stack yang masih tercatat tetap menahan host. Penghapusan terverifikasi menghapus seluruh disk VM, jadi gunakan penyimpanan persisten untuk data yang dibutuhkan di luar masa pakai host.
+Routers, stopped containers, and stacks that are still registered keep the host alive. A verified deletion removes the whole VM disk, so use persistent storage for data that must outlive the host.
 
-### Mengaktifkan dan mengatur
+### Turning it on and tuning it
 
-Scale-down otomatis aktif secara bawaan selama Container API berjalan dan mencakup semua tenant:
+Automatic scale-down is on by default while the Container API runs, and covers every tenant:
 
 ```bash
 ./provider/catalog/scripts/start-containers.sh
 ```
 
-| Opsi | Bawaan | Fungsi |
+| Option | Default | Purpose |
 | --- | --- | --- |
-| `--idle-seconds` | 30 | masa kosong minimum; `0` menonaktifkan worker, misalnya untuk mempertahankan host kosong yang sudah disiapkan |
-| `--scale-down-interval` | 30 | jeda antarpemeriksaan, dalam detik |
+| `--idle-seconds` | 30 | minimum empty time; `0` turns the worker off, for example to keep empty hosts that were prepared in advance |
+| `--scale-down-interval` | 30 | time between checks, in seconds |
 
-`GET /addon/containers/config` menampilkan `automatic_scale_down`, `idle_seconds`, dan `scale_down_interval` yang berlaku.
+`GET /addon/containers/config` shows the `automatic_scale_down`, `idle_seconds`, and `scale_down_interval` in effect.
 
-Cloud API serta skrip hub dan spoke harus mendukung penghapusan terverifikasi. Pada cluster yang masih memakai versi lama, jalankan `sudo ./cluster.sh update all` dari `cloud2023/vdc-cluster/`, lalu `sudo ./cluster.sh cloud restart`.
+The Cloud API and the hub and spoke scripts must support verified deletion. On a cluster that still runs an older version, run `sudo ./cluster.sh update all` from `cloud2023/vdc-cluster/`, then `sudo ./cluster.sh cloud restart`.
 
-### Identitas worker
+### Worker identity
 
-Worker tidak memerlukan username atau password provider. CaaS membuat `cloud2023/vdc-containers/state/.scale-down-worker.key` (mode 0600) saat startup, dan Cloud API membaca berkas yang sama untuk endpoint internal khusus penghapusan host CaaS yang sudah direservasi dan kosong. Kunci ini tidak memberi akses ke endpoint provider atau tenant. Jangan commit atau bagikan kunci.
+The worker needs no provider username or password. At startup the CaaS creates `cloud2023/vdc-containers/state/.scale-down-worker.key` (mode 0600), and the Cloud API reads the same file for an internal endpoint that only deletes CaaS hosts that are already reserved and empty. The key gives no access to provider or tenant endpoints. Do not commit or share it.
 
-Pada instalasi standar kedua layanan berjalan di PC hub, dengan URL Cloud API loopback atau HTTPS. Jika memakai direktori state khusus, set `VDC_CONTAINERS_STATE` pada kedua layanan. Lokasi kunci khusus dapat diatur melalui `VDC_CAAS_SCALE_DOWN_KEY_FILE`, juga pada keduanya.
+In a standard installation both services run on the hub PC, with a loopback or HTTPS Cloud API URL. If you use a custom state directory, set `VDC_CONTAINERS_STATE` on both services. A custom key location can be set with `VDC_CAAS_SCALE_DOWN_KEY_FILE`, also on both.
 
-## 3. Container host, manual
+## 3. Container hosts, manual
 
-Untuk pemeliharaan yang perlu segera membebaskan host, isi `TOKEN` dengan token provider atau tenant, lalu dari root repo:
+For maintenance that needs a host released right away, set `TOKEN` to a provider or tenant token, then from the repository root:
 
 ```bash
-./provider/scale-down/scale-down.sh --tenant tenant-a                          # daftar host dan kandidat
-./provider/scale-down/scale-down.sh --tenant tenant-a --apply ctr-tenant-a-2   # verifikasi, lalu hapus VM
+./provider/scale-down/scale-down.sh --tenant tenant-a                          # list hosts and candidates
+./provider/scale-down/scale-down.sh --tenant tenant-a --apply ctr-tenant-a-2   # verify, then delete the VM
 ```
 
-Skrip hanya menerima host `ready` tanpa container dan stack, memakai verifikasi yang sama dengan jalur otomatis, dan menunggu job selesai. `CONTAINER_API` mengganti alamat Container API, dan `CONTAINER_WAIT_SECONDS` mengatur batas tunggu (bawaan 1200 detik).
+The script only accepts `ready` hosts without containers or stacks, uses the same verification as the automatic path, and waits for the job to finish. `CONTAINER_API` changes the Container API address, and `CONTAINER_WAIT_SECONDS` sets the time limit (1200 seconds by default).
 
-## Gangguan
+## Problems
 
-| Kondisi | Yang terjadi dan tindakan |
+| Condition | What happens and what to do |
 | --- | --- |
-| SSH atau pemeriksaan Docker gagal | Host kembali `ready` dan diperiksa lagi setelah masa idle. |
-| Masih ada container atau volume Docker | Penghapusan ditolak. Konfirmasi isi volume dengan tenant sebelum mencadangkan atau menghapusnya. |
-| Penghapusan sudah diminta tetapi job gagal | Catatan host berstatus `error`. Periksa log job CaaS, job Cloud API, dan kondisi spoke sebelum menindaklanjuti. |
-| Host berada di spoke yang hilang | Scale-down tidak berlaku. Ikuti [runbook pemulihan](../runbooks/recover-laptop.md). |
+| SSH or the Docker check fails | The host returns to `ready` and is checked again after the idle time. |
+| A container or Docker volume is still there | The deletion is refused. Confirm the volume's contents with the tenant before backing it up or deleting it. |
+| The deletion was requested but the job failed | The host record has status `error`. Check the CaaS job log, the Cloud API job, and the spoke before taking action. |
+| The host is on a lost spoke | Scale-down does not apply. Follow the [recovery runbook](../runbooks/recover-laptop.md). |
 
-## Menguji
+## Testing
 
-Pada tenant uji sementara, buat dua host dan jalankan workload di salah satunya. Tunggu masa idle dan cek bahwa job `host-delete` berjalan otomatis untuk host kosong. VM host kosong harus hilang dan URL workload harus tetap berfungsi. Tambahkan volume Docker pada host uji kosong lain dan cek bahwa job menolak menghapusnya.
+In a temporary test tenant, create two hosts and run a workload on one of them. Wait for the idle time and check that a `host-delete` job starts automatically for the empty host. The empty host's VM must disappear and the workload's URL must keep working. Add a Docker volume to another empty test host and check that the job refuses to delete it.
 
-Tes tanpa cluster:
+Tests without a cluster:
 
 ```bash
 (cd cloud2023/vdc-containers && python3 -B test_containers.py && python3 -B -m unittest test_scale_down_worker)

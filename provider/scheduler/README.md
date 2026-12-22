@@ -17,22 +17,20 @@ language works. How the cluster uses plug-ins (modes, commands, the API) is in
 | `simulate.py` | replays a burst of requests with one or more plug-ins and compares them |
 | `examples/` | inputs: `basic`, `noisy` (an overloaded PC), `full`, `newnode` (no telemetry yet), and `requests.txt` for the simulator |
 
-<a id="konfigurasi-saat-ini"></a>
+## Current configuration
 
-## Konfigurasi saat ini
+The active settings are in [`provider/cluster.conf`](../cluster.conf). `cluster.sh update` and `cluster.sh sched mode` send that file to the hub.
 
-Pengaturan aktif berada di [`provider/cluster.conf`](../cluster.conf). `cluster.sh update` dan `cluster.sh sched mode` mengirim berkas itu ke hub.
-
-| Pengaturan | Nilai | Arti |
+| Setting | Value | Meaning |
 |---|---|---|
-| `SCHED_MODE` | `active` | plug-in menentukan spoke; aturan bawaan hub hanya menjadi cadangan |
-| `SCHED_DEFAULT` | `spread` | kebijakan jika permintaan dan tenant tidak menyebut kebijakan lain |
-| `SCHED_TIMEOUT` | `5` | batas waktu plug-in dalam detik |
-| `GUEST_HOST_RESERVE` | `512` | RAM setiap node (MB) yang tidak diberikan ke guest |
+| `SCHED_MODE` | `active` | the plug-in chooses the spoke; the hub's built-in rule is only the fallback |
+| `SCHED_DEFAULT` | `spread` | the policy when neither the request nor the tenant names another one |
+| `SCHED_TIMEOUT` | `5` | time limit for a plug-in, in seconds |
+| `GUEST_HOST_RESERVE` | `512` | RAM of each node (MB) that is never given to guests |
 
-`spread.sh` dan `firstfit.sh` di folder ini adalah symlink ke plug-in yang dipasang di hub,
-`cloud2023/vdc-cluster/hub/rootfs/etc/lab/scheduler.d/`. Berkas aslinya tetap di sana karena ikut
-dibangun ke dalam image hub. `cluster.sh sched install` memakai `test-plugin.sh` dari folder ini.
+`spread.sh` and `firstfit.sh` in this folder are symlinks to the plug-ins installed on the hub,
+`cloud2023/vdc-cluster/hub/rootfs/etc/lab/scheduler.d/`. The originals stay there because they are
+built into the hub image. `cluster.sh sched install` uses `test-plugin.sh` from this folder.
 
 ## Trying it
 

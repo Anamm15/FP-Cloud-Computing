@@ -1,22 +1,22 @@
-runc merupakan low level container runtime
+runc is a low level container runtime
 
-spec: untuk membuat spec dalam config.json runc spec
+spec: to create the spec in config.json, runc spec
 
 edit config.json:
 
 process sh, -c, while true;do sleep 1000;done
 
-userid --> 0 adalah root
+userid --> 0 is root
 
 groupid
 
-terminal --> false, agar container bisa didetach
+terminal --> false, so that the container can be detached
 
-rootfs : readonly --> false agar bisa ditulisi
+rootfs : readonly --> false so that it is writable
 
-bydefault direktori rootfs harus disiapkan
+by default the rootfs directory has to be prepared
 
-untuk mempersiapkan rootfs dapat mengekstrak dari container yang ada di docker hub
+to prepare the rootfs you can extract it from a container on docker hub
 
 #mkdir -p rootfs #docker export $(docker run -d alpine:3.18) | tar -C rootfs -xv
 
@@ -26,12 +26,12 @@ runc run -d
 show container list
 
 runc list
-exec dengan user tertentu
+exec as a specific user
 
-runc exec -t --user 1000:1000 /bin/sh jika tanpa --user makan akan menggunakan default yang ada di config.json
-mematikan proses
+runc exec -t --user 1000:1000 /bin/sh without --user it uses the default in config.json
+kill a process
 
 runc kill KILL
-menghapus container
+delete a container
 
 runc delete

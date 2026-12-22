@@ -1,98 +1,98 @@
 # VDC PaaS
 
-VDC PaaS menjalankan aplikasi HTTP dari image container di dalam tenant. Setiap aplikasi memiliki satu router Nginx dan satu URL yang dapat diakses dari jaringan kampus. Router meneruskan trafik ke replika melalui port internal tenant.
+VDC PaaS runs HTTP applications from container images inside a tenant. Each application has one Nginx router and one URL that can be reached from the campus network. The router forwards traffic to the replicas through the tenant's internal ports.
 
-## Susunan folder
+## Folder layout
 
-| Folder | Isi |
+| Folder | Contents |
 | --- | --- |
-| [`api/`](api) | `server.py`, API PaaS yang dipanggil pelanggan lewat portal, dan `customer-command.yml`, playbook yang dijalankannya untuk setiap permintaan |
-| [`controller/`](controller) | `controller.py` untuk deploy, scale, dan rolling update, `router.py` untuk konfigurasi Nginx, dan `storage.py` untuk PostgreSQL |
-| [`autoscaler/`](autoscaler) | `autoscaler.py` untuk keputusan scaling, `managed_autoscale.py` untuk worker semua tenant, dan `autoscale.json` untuk kebijakannya |
-| [`client/`](client) | CLI `paas` untuk pelanggan |
-| [`deploy/`](deploy) | Konfigurasi deklaratif: `tenant.yaml` (IaaS), `apps.yml` (aplikasi), dan `site.yml` (playbook) |
-| [`customer/`](customer) | Contoh repo aplikasi pelanggan beserta pipeline-nya |
-| [`tests/`](tests) | Tes otomatis |
+| [`api/`](api) | `server.py`, the PaaS API that customers call through the portal, and `customer-command.yml`, the playbook it runs for every request |
+| [`controller/`](controller) | `controller.py` for deployment, scaling, and rolling updates, `router.py` for the Nginx configuration, and `storage.py` for PostgreSQL |
+| [`autoscaler/`](autoscaler) | `autoscaler.py` for scaling decisions, `managed_autoscale.py` for the worker that serves all tenants, and `autoscale.json` for its policy |
+| [`client/`](client) | The `paas` CLI for customers |
+| [`deploy/`](deploy) | Declarative configuration: `tenant.yaml` (IaaS), `apps.yml` (applications), and `site.yml` (playbook) |
+| [`customer/`](customer) | A sample customer application repository with its pipeline |
+| [`tests/`](tests) | Automated tests |
 
-`requirements.txt` serta berkas runtime `.venv/` dan `.autoscale-*` berada langsung di `paas/`. Jalankan tes dari root repo dengan perintah berikut.
+`requirements.txt` and the runtime files `.venv/` and `.autoscale-*` are directly in `paas/`. Run the tests from the repository root with this command.
 
 ```bash
 paas/.venv/bin/python -m unittest discover -s paas/tests -v
 ```
 
-## Jenis CLI
+## The CLIs
 
-| CLI | Pengguna | Fungsi |
+| CLI | Users | Purpose |
 | --- | --- | --- |
-| [`paas`](client/paas) | Pelanggan dan pipeline aplikasi | CLI Python yang mengirim operasi aplikasi ke API PaaS melalui portal provider. |
-| [`controller.py`](controller/controller.py) | Provider dan Ansible | CLI internal yang mengelola aplikasi lewat API CaaS. Mode `request` menangani operasi pelanggan. Mode `plan` dan `apply` merekonsiliasi aplikasi dari [`apps.yml`](deploy/apps.yml). |
-| [`vdc.py`](../cloud2023/iac-lab/vdc.py) | Provider dan pipeline infrastruktur | CLI IaC untuk membandingkan dan menerapkan konfigurasi dasar IaaS tenant dari [`tenant.yaml`](deploy/tenant.yaml). |
+| [`paas`](client/paas) | Customers and application pipelines | Python CLI that sends application operations to the PaaS API through the provider portal. |
+| [`controller.py`](controller/controller.py) | Provider and Ansible | Internal CLI that manages applications through the CaaS API. The `request` mode handles customer operations. The `plan` and `apply` modes reconcile the applications in [`apps.yml`](deploy/apps.yml). |
+| [`vdc.py`](../cloud2023/iac-lab/vdc.py) | Provider and infrastructure pipeline | IaC CLI that compares and applies the tenant's basic IaaS configuration from [`tenant.yaml`](deploy/tenant.yaml). |
 
-CLI pelanggan menyediakan operasi berikut.
+The customer CLI provides these operations.
 
-| Perintah | Fungsi |
+| Command | Purpose |
 | --- | --- |
-| `login`, `logout` | Memperoleh token tenant dari Cloud API melalui portal dan menyimpannya dalam berkas lokal yang hanya dapat diakses pengguna. Logout menghapus berkas sesi lokal. |
-| `deploy` | Membuat aplikasi dari image atau memperbarui aplikasi yang sudah ada dengan tetap mempertahankan URL-nya. |
-| `storage create` | Menyiapkan satu container PostgreSQL di jaringan internal tenant. Nama yang sama memakai kembali container dan kredensialnya. |
-| `scale` | Mengubah jumlah replika sesuai kapasitas host fisik dan kuota tenant. |
-| `autoscale status/events` | Melihat kebijakan yang aktif, RPS, serta riwayat replika dan container host. |
-| `autoscale disable/enable` | Menjeda atau mengaktifkan kembali autoscaling dengan kebijakan provider. |
-| `env` | Mengubah satu variabel lingkungan dan menerapkan perubahan ke replika. |
-| `list`, `logs` | Menampilkan status, URL, image, dan penempatan replika dalam JSON, atau membaca log router dan replika aktif. |
-| `delete` | Menghapus container aplikasi dan membebaskan port kampus. VM container host dapat dipakai kembali. |
+| `login`, `logout` | Gets a tenant token from the Cloud API through the portal and stores it in a local file that only the user can access. Logout deletes the local session file. |
+| `deploy` | Creates an application from an image, or updates an existing one while keeping its URL. |
+| `storage create` | Prepares one PostgreSQL container on the tenant's internal network. Using the same name again reuses the container and its credentials. |
+| `scale` | Changes the number of replicas within the physical host capacity and the tenant's quota. |
+| `autoscale status/events` | Shows the active policy, the RPS, and the history of replicas and container hosts. |
+| `autoscale disable/enable` | Pauses autoscaling, or turns it back on with the provider's policy. |
+| `env` | Changes one environment variable and applies the change to the replicas. |
+| `list`, `logs` | Shows the status, URL, image, and replica placement as JSON, or reads the logs of the router and the active replicas. |
+| `delete` | Deletes the application's containers and releases its campus port. The container host VMs can be reused. |
 
-## Mekanisme deploy
+## How a deployment works
 
-1. **Permintaan pelanggan.** CLI mengirim operasi beserta token tenant ke API PaaS. API memvalidasi identitas tenant, membuat job asinkron, lalu menjalankan playbook tetap [`customer-command.yml`](api/customer-command.yml). CLI memantau status job sampai hasil tersedia.
-2. **Penempatan replika.** Controller menggunakan token pelanggan untuk meminta CaaS menyiapkan container host sesuai kebutuhan. Hub memilih spoke pada host fisik yang berbeda secara otomatis. Controller memeriksa `physical_host_id` sebelum menjalankan replika. Image perlu dapat ditarik oleh host dan melayani HTTP pada path `/`. Port container default adalah 80.
-3. **Penerusan trafik.** Aplikasi memperoleh satu port kampus melalui router Nginx. Replika baru masuk ke konfigurasi router setelah lolos pemeriksaan HTTP. Perubahan jumlah replika dan revisi aplikasi mempertahankan URL yang sama.
-4. **Rolling update.** Jika ada host fisik yang belum menjalankan replika aplikasi, controller menyiapkan dan memeriksa replika pengganti sebelum menghapus replika lama. Jika semua host fisik terpakai, controller mengganti satu replika pada satu waktu selama replika lain yang sehat masih melayani trafik. Jika pengganti gagal pada host fisik yang sama, controller mencoba memulihkan replika sebelumnya. Aplikasi dengan satu replika memerlukan satu host fisik cadangan untuk rolling update.
+1. **Customer request.** The CLI sends the operation and the tenant token to the PaaS API. The API validates the tenant's identity, creates an asynchronous job, then runs the fixed playbook [`customer-command.yml`](api/customer-command.yml). The CLI follows the job's status until the result is available.
+2. **Replica placement.** The controller uses the customer's token to ask the CaaS for the container hosts it needs. The hub automatically picks spokes on different physical hosts. The controller checks `physical_host_id` before it starts a replica. The hosts must be able to pull the image, and the image must serve HTTP on the path `/`. The default container port is 80.
+3. **Traffic forwarding.** The application gets one campus port through the Nginx router. A new replica enters the router configuration only after it passes the HTTP check. Changing the number of replicas or the application's revision keeps the same URL.
+4. **Rolling update.** If a physical host is not yet running a replica of the application, the controller prepares and checks the replacement before it deletes the old replica. If all physical hosts are in use, the controller replaces one replica at a time while the other healthy replicas keep serving traffic. If a replacement on the same physical host fails, the controller tries to restore the previous replica. An application with one replica needs one spare physical host for a rolling update.
 
-Deploy deklaratif memakai [`site.yml`](deploy/site.yml) untuk membaca image, port, dan jumlah replika dari `apps.yml`. Dalam mode pemeriksaan, playbook melaporkan rencana perubahan. Dalam mode apply, playbook menyesuaikan kondisi aktual dengan manifest. `tenant.yaml` mendeskripsikan sumber daya dasar IaaS, sedangkan CaaS menyediakan VM container host sesuai kebutuhan aplikasi.
+Declarative deployment uses [`site.yml`](deploy/site.yml) to read the image, port, and number of replicas from `apps.yml`. In check mode, the playbook reports the planned changes. In apply mode, it brings the actual state in line with the manifest. `tenant.yaml` describes the basic IaaS resources, while the CaaS provides container host VMs as the applications need them.
 
 <a id="customer-acceptance-test"></a>
 
-### Kriteria penerimaan deploy
+### Deployment acceptance criteria
 
-Untuk aplikasi demo dengan dua replika, URL kampus harus merespons HTTP 200 dan kedua replika harus berstatus `running` dengan dua nilai `physical_host_id` yang berbeda. URL tetap sama setelah aplikasi diperbarui atau jumlah replika diubah.
+For the demo application with two replicas, the campus URL must respond with HTTP 200 and both replicas must be `running` with two different `physical_host_id` values. The URL stays the same after the application is updated or its number of replicas changes.
 
-## Storage PostgreSQL
+## PostgreSQL storage
 
 ```bash
 paas storage create notes
-paas deploy saas <image-saas> --port 8080 --storage notes --env-file app-env.json
+paas deploy saas <saas-image> --port 8080 --storage notes --env-file app-env.json
 ```
 
-`app-env.json` adalah objek JSON dengan nilai string. Untuk VDC Notes, isi `SESSION_SECRET` dan `METRICS_TOKEN` dengan secret aplikasi. PaaS menemukan PostgreSQL milik tenant yang sedang login dan menyuntikkan `DATABASE_URL` ke replika. Deploy berikutnya memakai storage yang sama secara otomatis. Opsi `--replicas` mengatur jumlah replika saat deploy. CLI menampilkan nama database container dan statusnya tanpa mencetak kredensial.
+`app-env.json` is a JSON object with string values. For VDC Notes, set `SESSION_SECRET` and `METRICS_TOKEN` to the application's secrets. The PaaS finds the PostgreSQL instance of the logged-in tenant and injects `DATABASE_URL` into the replicas. Later deployments use the same storage automatically. The `--replicas` option sets the number of replicas at deployment. The CLI shows the database container's name and status without printing its credentials.
 
-Port PostgreSQL tersedia melalui alamat internal tenant. Rollout, scale, atau penghapusan aplikasi mempertahankan container PostgreSQL. Data bertahan saat PostgreSQL di-restart pada container yang sama. Simpan backup untuk pemulihan jika container atau host hilang.
+The PostgreSQL port is available on the tenant's internal address. Rolling out, scaling, or deleting the application keeps the PostgreSQL container. The data survives a PostgreSQL restart in the same container. Keep backups for recovery in case the container or its host is lost.
 
-## Autoscaling berbasis RPS
+## RPS-based autoscaling
 
-Autoscaling aktif secara bawaan setelah `paas deploy` berhasil, termasuk jika deploy pertama dilakukan akun customer biasa. Worker PaaS memperoleh token Cloud berumur pendek yang hanya berlaku untuk tenant aplikasi. Tenant tidak perlu membuat akun worker atau mengaktifkan autoscaling lebih dulu. Worker tetap berjalan setelah pelanggan logout. Aplikasi lama yang belum terdaftar akan masuk pada deploy berikutnya.
+Autoscaling is on by default after a successful `paas deploy`, even when an ordinary customer account makes the first deployment. The PaaS worker gets a short-lived Cloud token that is valid only for the application's tenant. The tenant does not need to create a worker account or turn autoscaling on first. The worker keeps running after the customer logs out. Older applications that are not registered yet join at their next deployment.
 
-### Konfigurasi provider
+### Provider configuration
 
-[`autoscale.json`](autoscaler/autoscale.json) menentukan satu kebijakan untuk semua aplikasi yang ikut autoscaling. Ubah file ini dan restart API PaaS untuk menerapkan kebijakan baru, atau pilih file lain dengan `--autoscale-config`.
+[`autoscale.json`](autoscaler/autoscale.json) sets one policy for all autoscaled applications. Edit this file and restart the PaaS API to apply a new policy, or choose another file with `--autoscale-config`.
 
-| Parameter | Bawaan | Fungsi |
+| Parameter | Default | Purpose |
 | --- | --- | --- |
-| `min_replicas`, `max_replicas` | `1`, `3` | Batas bawah dan atas jumlah replika. |
-| `up_rps`, `down_rps` | `10`, `5` | Tambah replika saat RPS di atas ambang naik, kurangi saat di bawah ambang turun. |
-| `up_windows`, `down_windows` | `2`, `3` | Jumlah sampel berturut-turut untuk memicu perubahan. |
-| `interval` | `10` detik | Jeda antara sampel router. |
-| `cooldown` | `60` detik | Jeda sebelum autoscaler boleh mengubah replika lagi setelah percobaan scaling. |
+| `min_replicas`, `max_replicas` | `1`, `3` | Lower and upper limit on the number of replicas. |
+| `up_rps`, `down_rps` | `10`, `5` | Add a replica when RPS is above the upper threshold, remove one when it is below the lower threshold. |
+| `up_windows`, `down_windows` | `2`, `3` | Number of consecutive samples that triggers a change. |
+| `interval` | `10` seconds | Time between router samples. |
+| `cooldown` | `60` seconds | Time after a scaling attempt before the autoscaler may change the replicas again. |
 
-Scale-up memakai penempatan PaaS lintas host fisik. Scale-down menunggu router menyelesaikan koneksi lama sebelum menghapus replika. Jika scale-down otomatis CaaS aktif, add-on mengambil alih penghapusan host kosong setelah masa idle. Jika fitur itu nonaktif, autoscaler PaaS tetap memakai operasi `verify_empty=true` pada host yang ditinggalkan. [Mekanisme scale-down](../provider/scale-down/README.md)
+Scale-up uses the PaaS placement across physical hosts. Scale-down waits for the router to finish old connections before it deletes a replica. If automatic CaaS scale-down is on, the add-on takes over the deletion of empty hosts after the idle time. If it is off, the PaaS autoscaler still uses the `verify_empty=true` operation on the host it vacated. [How scale-down works](../provider/scale-down/README.md)
 
-### Autentikasi worker di sisi provider
+### Worker authentication on the provider side
 
-Jalankan versi terbaru Cloud API dan PaaS. Pada instalasi standar dengan satu checkout, PaaS membuat `paas/.autoscale-worker.key` dengan mode `0600` saat startup, dan Cloud API membaca file yang sama. Jika proses memakai path berbeda, set `VDC_PAAS_AUTOSCALE_KEY_FILE` pada kedua layanan ke lokasi kunci yang sama. Token worker tidak memiliki izin admin tenant.
+Run the latest versions of the Cloud API and the PaaS. In a standard installation with one checkout, the PaaS creates `paas/.autoscale-worker.key` with mode `0600` at startup, and the Cloud API reads the same file. If the processes use different paths, set `VDC_PAAS_AUTOSCALE_KEY_FILE` on both services to the same key location. The worker token has no tenant admin rights.
 
-PaaS menyimpan status aktif/nonaktif setiap aplikasi pada `paas/.autoscale-state.json`. Gunakan `--autoscale-state /path/ke/state.json` untuk memilih lokasi persisten lain. Riwayat sampling menyimpan sampai 720 event per aplikasi di memori. Ekspor bukti uji sebelum restart atau sebelum kebijakan dinonaktifkan.
+The PaaS stores whether autoscaling is on for each application in `paas/.autoscale-state.json`. Use `--autoscale-state /path/to/state.json` to choose another persistent location. The sampling history keeps up to 720 events per application in memory. Export your test evidence before a restart or before the policy is disabled.
 
-Provider juga bisa memakai akun worker yang telah disiapkan melalui `--autoscale-accounts /path/ke/accounts.json` atau `PAAS_AUTOSCALE_ACCOUNTS`. Simpan password pada file mode `0600`. Path `password_file` dihitung dari direktori JSON.
+The provider can also use prepared worker accounts with `--autoscale-accounts /path/to/accounts.json` or `PAAS_AUTOSCALE_ACCOUNTS`. Store the password in a file with mode `0600`. The `password_file` path is relative to the directory of the JSON file.
 
 ```json
 {
@@ -103,9 +103,9 @@ Provider juga bisa memakai akun worker yang telah disiapkan melalui `--autoscale
 }
 ```
 
-### Uji autoscaling di vdc-cluster dari klien
+### Testing autoscaling on vdc-cluster from a client
 
-Siapkan tenant uji yang mempunyai kuota dua container host. Untuk membuktikan penambahan dan penghapusan host, mulai ketika tenant baru memakai satu host. Dari PC kampus, gunakan CLI terbaru yang diunduh dari portal dan login dengan akun customer di tenant uji.
+Prepare a test tenant with a quota of two container hosts. To show a host being added and removed, start while the tenant uses only one host. On a campus PC, use the latest CLI downloaded from the portal and log in with a customer account of the test tenant.
 
 ```bash
 paas deploy scale-demo nginx:alpine --replicas 1
@@ -114,13 +114,13 @@ url=$(paas list scale-demo | jq -er '.[0].url')
 curl -fsS "$url/"
 ```
 
-Jika VDC Notes sudah berjalan pada tenant uji, gunakan nama aplikasinya sebagai pengganti `scale-demo`. Tunggu beberapa sampel idle, lalu beri beban ke URL aplikasi.
+If VDC Notes already runs in the test tenant, use its application name instead of `scale-demo`. Wait for a few idle samples, then put load on the application's URL.
 
 ```bash
 ab -t 180 -n 1000000 -c 8 -l "$url/" | tee ab-test.txt
 ```
 
-Dari terminal klien lain, pantau `paas autoscale status scale-demo` dan lihat riwayat lewat `paas autoscale events scale-demo`. Dengan konfigurasi bawaan, cari event `scaled` dengan dua replika setelah dua sampel di atas 10 RPS. Setelah beban berhenti, tunggu cooldown dan tiga sampel di bawah 5 RPS. Cari event `scaled` dengan satu replika dan, jika host kedua kosong dan lolos verifikasi CaaS, `host-removal-complete` dengan satu host. URL harus tetap merespons HTTP 200. Simpan ringkasan ApacheBench dan data berikut untuk grafik. [Dokumentasi ApacheBench](https://httpd.apache.org/docs/2.4/programs/ab.html)
+From another client terminal, watch `paas autoscale status scale-demo` and read the history with `paas autoscale events scale-demo`. With the default configuration, look for a `scaled` event with two replicas after two samples above 10 RPS. When the load stops, wait for the cooldown and three samples below 5 RPS. Look for a `scaled` event with one replica and, if the second host is empty and passes the CaaS verification, `host-removal-complete` with one host. The URL must keep responding with HTTP 200. Save the ApacheBench summary and the following data for the graph. [ApacheBench documentation](https://httpd.apache.org/docs/2.4/programs/ab.html)
 
 ```bash
 paas autoscale events scale-demo > autoscale-test.json
@@ -132,26 +132,26 @@ paas autoscale events scale-demo > autoscale-test.json
 curl -fsS "$url/"
 ```
 
-Gunakan `paas autoscale disable scale-demo` untuk kembali mengatur replika secara manual. Pilihan ini bertahan saat redeploy dan restart, dan dapat diaktifkan kembali dengan `paas autoscale enable scale-demo`. `paas delete` menghapus status autoscaling aplikasi.
+Use `paas autoscale disable scale-demo` to go back to setting the replicas by hand. This choice survives redeployments and restarts, and can be reversed with `paas autoscale enable scale-demo`. `paas delete` removes the application's autoscaling state.
 
-## Metering PaaS dan SaaS
+## PaaS and SaaS metering
 
-`vdc_meter.py` mencatat app-hours, request router per aplikasi, dan pemakaian per pelanggan VDC Notes. [Konfigurasi dan panduan uji metering](../provider/meter/README.md#uji-metering-paas-dan-saas)
+`vdc_meter.py` records app-hours, router requests per application, and usage per VDC Notes customer. [Metering configuration and test guide](../provider/meter/README.md#testing-paas-and-saas-metering)
 
 ## CI/CD
 
-### Infrastruktur provider
+### Provider infrastructure
 
-[Workflow infrastruktur PaaS](../.github/workflows/paas-infra.yml) berada di repo provider. Job infrastruktur berjalan pada runner GitHub Actions self-hosted berlabel `vdc`, dengan variabel `VDC_API` dan `VDC_PORTAL` serta secret `VDC_USER` dan `VDC_PASS` milik tenant infrastruktur.
+The [PaaS infrastructure workflow](../.github/workflows/paas-infra.yml) is in the provider repository. The infrastructure job runs on a self-hosted GitHub Actions runner with the label `vdc`, using the variables `VDC_API` and `VDC_PORTAL` and the secrets `VDC_USER` and `VDC_PASS` of the infrastructure tenant.
 
-- **Pull request dari repo yang sama.** Workflow memeriksa sintaks Ansible, membuat plan IaaS dengan `vdc.py`, dan meminta plan aplikasi lewat mode pemeriksaan Ansible. Hasil plan diunggah sebagai artefak dan diringkas dalam komentar PR.
-- **Push ke `main` atau pemicu manual pada `main`.** Workflow menerapkan konfigurasi IaaS lalu manifest aplikasi. Setelah apply, plan IaaS harus menunjukkan bahwa tidak ada perubahan dan apply Ansible kedua harus menghasilkan `changed=0`. Smoke test memeriksa dua replika demo yang berjalan pada host fisik berbeda dan menguji akses HTTP ke URL kampus.
+- **Pull requests from the same repository.** The workflow checks the Ansible syntax, makes an IaaS plan with `vdc.py`, and requests an application plan through Ansible's check mode. The plan is uploaded as an artifact and summarized in a PR comment.
+- **Pushes to `main`, or a manual run on `main`.** The workflow applies the IaaS configuration, then the application manifest. After the apply, the IaaS plan must show no changes and a second Ansible apply must report `changed=0`. The smoke test checks that two demo replicas run on different physical hosts and tests HTTP access to the campus URL.
 
-### Aplikasi pelanggan
+### Customer applications
 
-[Workflow aplikasi pelanggan](customer/.github/workflows/application.yml) disiapkan untuk repo aplikasi terpisah dan dipicu oleh setiap push ke `main`. Runner self-hosted berlabel `vdc` memerlukan akses ke portal PaaS, URL kampus, GitHub, dan GHCR, serta akses ke Docker. Workflow memakai variabel `PAAS_ENDPOINT` dan secret `VDC_USER` serta `VDC_PASS` milik tenant pelanggan.
+The [customer application workflow](customer/.github/workflows/application.yml) is meant for a separate application repository and is triggered by every push to `main`. The self-hosted runner with the label `vdc` needs access to the PaaS portal, the campus URLs, GitHub, and GHCR, as well as to Docker. The workflow uses the variable `PAAS_ENDPOINT` and the secrets `VDC_USER` and `VDC_PASS` of the customer's tenant.
 
-1. **CI.** Job pengujian menjalankan lint dan unit test. Job rilis berjalan setelah keduanya lulus, lalu membangun dan memublikasikan image ke GHCR dengan tag SHA commit. Image harus dapat ditarik oleh container host tenant.
-2. **Staging.** Job rilis menggunakan CLI `paas` untuk deploy image ke `saas-staging`. Endpoint `/` dan `/health` harus mengembalikan HTTP 200 sebelum rilis berlanjut.
-3. **Produksi.** Workflow memakai image yang sama untuk `saas`, menetapkan dua replika, lalu memeriksa bahwa keduanya berjalan pada host fisik berbeda dan kedua endpoint mengembalikan HTTP 200.
-4. **Rollback.** Jika deploy atau verifikasi produksi gagal dan image produksi sebelumnya tersedia, workflow mencoba menerapkan kembali image tersebut dan memverifikasinya. Job rilis tetap berstatus gagal agar kegagalan revisi baru terlihat.
+1. **CI.** The test job runs lint and unit tests. The release job runs after both pass, then builds the image and publishes it to GHCR with the commit SHA as its tag. The tenant's container hosts must be able to pull the image.
+2. **Staging.** The release job uses the `paas` CLI to deploy the image to `saas-staging`. The `/` and `/health` endpoints must return HTTP 200 before the release continues.
+3. **Production.** The workflow uses the same image for `saas`, sets two replicas, then checks that both run on different physical hosts and that both endpoints return HTTP 200.
+4. **Rollback.** If the production deployment or its verification fails and the previous production image is available, the workflow tries to deploy that image again and verifies it. The release job still ends as failed so that the failure of the new revision is visible.

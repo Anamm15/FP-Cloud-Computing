@@ -97,7 +97,7 @@ stop times before using invoices for payment.
 
 Use a fresh Developer or Project test tenant `tenant-b` on a test cluster. Run a `lab-basic` VM
 named `b1` with a harmless test HTTP page and open one public HTTP tunnel to it using the
-[Phase 4 tunnel guide](../../PANDUAN.md#42-akses-web-publik-dengan-cloudflare-quick-tunnel). Run one container
+[Phase 4 tunnel guide](../../GUIDE.md#42-public-web-access-with-cloudflare-quick-tunnel). Run one container
 named `web` with flavor `ctr-basic` on its automatically created `lab-container` host. Make sure the
 VMs and container are running and the tunnel is open. Keep the same resources active for six
 five-minute samples of each meter within the same UTC month.
@@ -267,25 +267,25 @@ A command that fails is logged and that round skips it; the other metrics are st
 Prices: each sample keeps the price it was charged at, so a new price in `metrics.json` applies
 from the meter's next start, and past charges stay as they were.
 
-## Uji metering PaaS dan SaaS
+## Testing PaaS and SaaS metering
 
-Definisi di [metrics.json](metrics.json) menagih PaaS ke tenant pemilik aplikasi: `paas-app-hours` Rp5 per app-hour dan `paas-requests` Rp0,001 per request. Metrik `saas-customer-*` tetap Rp0 karena pelanggan SaaS ditagih oleh pemilik aplikasi, bukan oleh provider. Tarif dan alasannya ada di [katalog layanan](../catalog/README.md#platform-and-application-services).
+The definitions in [metrics.json](metrics.json) charge the PaaS to the tenant that owns the application: `paas-app-hours` at Rp5 per app-hour and `paas-requests` at Rp0.001 per request. The `saas-customer-*` metrics stay at Rp0 because SaaS customers are billed by the application's owner, not by the provider. The rates and the reasons for them are in the [service catalog](../catalog/README.md#platform-and-application-services).
 
-| Metrik | Sumber dan satuan laporan |
+| Metric | Source and unit in the report |
 |---|---|
-| `paas-app-hours` | Satu aplikasi aktif jika router dan minimal satu replika terdeteksi berjalan. Satu sampel 5 menit menyumbang 5/60 app-hour, berapa pun jumlah replikanya. |
-| `paas-requests` | Selisih penghitung HTTP pada router publik, termasuk respons error dan panggilan yang mencapai rute publik seperti endpoint metrik SaaS. Probe di listener privat dikurangi. |
-| `saas-customer-requests` | Selisih aktivitas catatan yang terautentikasi per ID pelanggan, dari halaman `/notes` dan API catatan. |
-| `saas-customer-notes` | Jumlah catatan per pelanggan pada saat sampling, dilaporkan sebagai note-hour. |
-| `saas-customer-storage` | Byte UTF-8 pada judul dan isi catatan per pelanggan pada saat sampling, dilaporkan sebagai byte-hour. |
+| `paas-app-hours` | One application is active if its router and at least one replica are found running. One 5-minute sample adds 5/60 app-hour, whatever the number of replicas. |
+| `paas-requests` | The increase of the HTTP counter on the public router, including error responses and calls that reach public routes such as the SaaS metrics endpoint. Probes on the private listener are subtracted. |
+| `saas-customer-requests` | The increase in authenticated notes activity per customer ID, from the `/notes` page and the notes API. |
+| `saas-customer-notes` | The number of notes per customer at sampling time, reported as note-hours. |
+| `saas-customer-storage` | The UTF-8 bytes in the titles and bodies of notes per customer at sampling time, reported as byte-hours. |
 
-Counter pertama untuk setiap resource membentuk baseline. Setelah itu meter menyimpan selisih dan baseline baru dalam satu transaksi. Router yang restart atau diganti membentuk baseline baru. Request yang belum disampel sebelum restart tidak dapat dipulihkan dari penghitung router. `--check` menampilkan nilai dan kuantitas yang akan dicatat tanpa menggeser baseline. Kolom `vm` pada JSON laporan memuat kunci resource, misalnya `paas:saas` atau `saas:saas/customer:1`.
+The first counter value of each resource sets a baseline. After that, the meter saves the increase and the new baseline in one transaction. A router that restarts or is replaced sets a new baseline. Requests that were not sampled before a restart cannot be recovered from the router's counter. `--check` shows the values and quantities that would be recorded without moving the baseline. The `vm` column in the JSON report contains the resource key, for example `paas:saas` or `saas:saas/customer:1`.
 
-### Siapkan sumber metrik
+### Prepare the metric sources
 
-1. Jalankan CaaS dan PaaS versi terbaru. Deploy atau deploy ulang [VDC Notes](https://github.com/Anamm15/vdc-notes#6-deploy-dari-tenant-kosong-fase-7-poin-1) dari image terbaru agar router mendapat konfigurasi penghitung dan endpoint SaaS mengembalikan ID pelanggan. Pastikan aplikasi dapat diakses dari host meter.
-2. Dari root repo di host provider, siapkan akun Cloud API provider untuk meter. Set `VDC_CONTAINERS` jika add-on CaaS memakai alamat selain `http://127.0.0.1:8091`. URL Cloud API diambil dari konfigurasi meter.
-3. Simpan konfigurasi sumber SaaS sebagai JSON pada host meter. URL adalah URL publik aplikasi tanpa path. Gunakan file secret `METRICS_TOKEN` yang sama dengan aplikasi, misalnya `deploy/.secrets/metrics-token` di checkout repo `vdc-notes` (atau `saas/deploy/.secrets/metrics-token` di repo ini) jika `deploy/deploy.sh` dijalankan pada host tersebut, atau nilai secret `METRICS_TOKEN` di GitHub Environment jika aplikasi dirilis lewat pipeline. Path relatif `token_file` dihitung dari direktori file konfigurasi ini. Tambahkan satu entri untuk tiap aplikasi SaaS yang akan dimeter.
+1. Run the latest versions of the CaaS and the PaaS. Deploy or redeploy [VDC Notes](../../saas/README.md#6-deploying-from-an-empty-tenant-phase-7-point-1) from the latest image, so that the router gets the counter configuration and the SaaS endpoint returns customer IDs. Make sure the application can be reached from the meter's host.
+2. From the repository root on the provider host, prepare a provider Cloud API account for the meter. Set `VDC_CONTAINERS` if the CaaS add-on uses an address other than `http://127.0.0.1:8091`. The Cloud API URL comes from the meter's configuration.
+3. Save the SaaS source configuration as JSON on the meter's host. The URL is the application's public URL without a path. Use the same `METRICS_TOKEN` secret file as the application, for example `deploy/.secrets/metrics-token` in a checkout of the `vdc-notes` repository (or `saas/deploy/.secrets/metrics-token` in this repository) if `deploy/deploy.sh` ran on that host, or the value of the `METRICS_TOKEN` secret in the GitHub Environment if the application was released through the pipeline. A relative `token_file` path is resolved from the directory of this configuration file. Add one entry for each SaaS application to be metered.
 
 ```json
 [
@@ -293,15 +293,15 @@ Counter pertama untuk setiap resource membentuk baseline. Setelah itu meter meny
     "tenant": "tenant-paas",
     "app": "saas",
     "url": "http://lab-pc:47000",
-    "token_file": "/path/ke/saas/deploy/.secrets/metrics-token"
+    "token_file": "/path/to/saas/deploy/.secrets/metrics-token"
   }
 ]
 ```
 
 ```bash
-export VDC_SAAS_METER_CONFIG=/path/ke/saas-meter.json
+export VDC_SAAS_METER_CONFIG=/path/to/saas-meter.json
 export VDC_METER_USER=meter
-read -rsp 'Password provider meter: ' VDC_METER_PASSWORD; printf '\n'
+read -rsp 'Meter provider password: ' VDC_METER_PASSWORD; printf '\n'
 export VDC_METER_PASSWORD
 
 tenant=tenant-paas
@@ -316,16 +316,16 @@ jq --arg db "$test_dir/meter.db" '
 python3 provider/meter/vdc_meter.py -c "$meter_cfg" --check --tenant "$tenant"
 ```
 
-### Catat baseline, buat aktivitas, dan baca laporan
+### Record a baseline, create activity, and read the report
 
-1. Daftarkan dua pelanggan uji di UI SaaS. Untuk verifikasi jumlah request yang terkontrol, login melalui API atau simpan cookie dari signup menggunakan `curl -c` ke dua cookie jar terpisah. Jalankan baseline setelah kedua akun ada.
+1. Register two test customers in the SaaS UI. To verify a controlled number of requests, log in through the API or save the signup cookies with `curl -c` in two separate cookie jars. Run the baseline after both accounts exist.
 
    ```bash
    python3 provider/meter/vdc_meter.py -c "$meter_cfg" --once
    ```
 
-2. Buat beberapa catatan pada satu akun dan jumlah berbeda pada akun lain. Sebagai uji presisi, gunakan cookie jar masing-masing untuk mengirim empat dan dua request ke API catatan. `POST /api/notes` dengan JSON `{"title":"Uji","body":"metering"}` membuat catatan, sedangkan `GET /api/notes` membaca daftar. Tutup tab UI selama pengujian presisi agar request halaman tambahan tidak tercampur.
-3. Setelah sekitar satu menit, ambil sampel kedua. Pada jendela tanpa trafik lain, aktivitas API tadi menghasilkan tambahan 4 dan 2 pada dua kunci pelanggan. Penghitung PaaS mencakup kedua akun dan request HTTP lain yang mencapai URL publik. `--check` menunjukkan snapshot catatan dan byte mentah, sedangkan laporan menunjukkan pemakaiannya dikalikan interval.
+2. Create a few notes in one account and a different number in the other. For a precise test, use each account's cookie jar to send four and two requests to the notes API. `POST /api/notes` with the JSON `{"title":"Test","body":"metering"}` creates a note, while `GET /api/notes` reads the list. Close the UI tabs during the precise test so that extra page requests are not mixed in.
+3. After about a minute, take the second sample. In a window without other traffic, the API activity above adds 4 and 2 to the two customer keys. The PaaS counter covers both accounts and any other HTTP requests that reach the public URL. `--check` shows a snapshot of the raw notes and bytes, while the report shows their usage multiplied by the interval.
 
    ```bash
    python3 provider/meter/vdc_meter.py -c "$meter_cfg" --check --tenant "$tenant"
@@ -334,11 +334,11 @@ python3 provider/meter/vdc_meter.py -c "$meter_cfg" --check --tenant "$tenant"
      | jq '.lines[] | {metric, resource: .vm, quantity, unit, cost}'
    ```
 
-   Dua sampel satu menit dengan aplikasi aktif menghasilkan sekitar 0,0333 app-hour. Ulangi dengan dua replika untuk memastikan kontribusi setiap sampel tetap 1/60 app-hour. Tanpa aktivitas catatan baru, sampel berikutnya menambah nol request SaaS. Untuk penggunaan rutin, jalankan meter dengan konfigurasi provider tanpa `--once` agar interval sampling tetap konsisten.
+   Two one-minute samples with an active application give about 0.0333 app-hour. Repeat with two replicas to confirm that each sample still contributes 1/60 app-hour. Without new notes activity, the next sample adds zero SaaS requests. For regular use, run the meter with the provider configuration and without `--once` so that the sampling interval stays consistent.
 
-### Tagihan pelanggan SaaS
+### Billing SaaS customers
 
-[saas-billing.json](saas-billing.json) memakai tiga metrik SaaS yang sama dengan tarif pemilik VDC Notes: Rp0,5 per request, Rp30 per catatan per bulan, dan Rp0,005 per byte per bulan. Config ini memakai database sendiri (`state/saas-billing.db`) dan tidak dipakai portal. Jalankan sebagai proses meter kedua dengan `VDC_SAAS_METER_CONFIG` dan akun meter yang sama seperti di atas. Sampel pertama hanya membentuk baseline request.
+[saas-billing.json](saas-billing.json) uses the same three SaaS metrics with the rates of the VDC Notes owner: Rp0.5 per request, Rp30 per note per month, and Rp0.005 per byte per month. This config uses its own database (`state/saas-billing.db`) and is not used by the portal. Run it as a second meter process with the same `VDC_SAAS_METER_CONFIG` and meter account as above. The first sample only sets the request baseline.
 
 ```bash
 python3 provider/meter/vdc_meter.py -c provider/meter/saas-billing.json --check --tenant "$tenant"

@@ -1,67 +1,67 @@
-# Runbook: memulihkan laptop
+# Runbook: recovering a laptop
 
-[`failover.py`](../recovery/README.md) mengotomatiskan pemulihan. Skrip menunggu masa tenggang, mencatat insiden, lalu membuat ulang VM tamu yang hilang pada spoke berstatus `Ready` dengan nama, alamat, port kampus, dan floating IP yang sama. Kebijakan bawaan berlaku untuk semua tenant. `provider/recovery/recovery.yaml` harus ada (salin dari [`recovery.example.yaml`](../recovery/recovery.example.yaml)), dan entri `tenants:` di dalamnya hanya diperlukan untuk pengecualian. Saat spoke lama kembali, skrip menghentikan salinan VM yang sudah digantikan.
+[`failover.py`](../recovery/README.md) automates recovery. The script waits for the grace period, records the incident, then recreates the lost guest VMs on a `Ready` spoke with the same name, address, campus ports, and floating IP. The default policy applies to all tenants. `provider/recovery/recovery.yaml` must exist (copy it from [`recovery.example.yaml`](../recovery/recovery.example.yaml)), and its `tenants:` entries are only needed for exceptions. When the old spoke comes back, the script stops the copies of VMs that have been replaced.
 
-Gunakan langkah manual di bawah jika pengawas tidak berjalan, guest memakai kebijakan `wait`, atau insiden berakhir `held/partial`. Perintah `./cluster.sh` dijalankan dari `cloud2023/vdc-cluster/` di PC utama, atau dari folder bundel di laptop spoke.
+Use the manual steps below if the watcher is not running, a guest uses the `wait` policy, or an incident ends as `held/partial`. `./cluster.sh` commands are run from `cloud2023/vdc-cluster/` on the main PC, or from the bundle folder on the spoke's laptop.
 
-## Tentukan kondisinya
+## Determine the situation
 
 ```bash
 sudo ./cluster.sh hubctl nodes
 sudo ./cluster.sh hubctl vms
 ```
 
-Spoke bisa berstatus `NotReady` sementara VM tamunya tetap terdaftar. Catat router dan replika yang bergantung pada spoke itu, lalu uji URL terdampak dari jaringan kampus.
+A spoke can be `NotReady` while its guest VMs are still registered. Note the routers and replicas that depend on that spoke, then test the affected URLs from the campus network.
 
-## Laptop masih bisa dipulihkan
+## The laptop can still be recovered
 
-1. Pertahankan disk spoke dan registrasi VM tamu.
-2. Di laptop tempat spoke berjalan, periksa dan pulihkan jaringan, lalu lihat apakah VM spoke menyala.
+1. Keep the spoke's disk and the guest VM registrations.
+2. On the laptop where the spoke runs, check and restore the network, then see whether the spoke VM is on.
 
    ```bash
-   sudo ./cluster.sh host show        # uplink atau handshake WireGuard
+   sudo ./cluster.sh host show        # uplink or WireGuard handshake
    sudo ./cluster.sh net-up
    sudo ./cluster.sh mtu-check
    sudo ./cluster.sh list
-   sudo ./cluster.sh start hv102      # hanya jika spoke berhenti
+   sudo ./cluster.sh start hv102      # only if the spoke is stopped
    ```
 
-   Agen bergabung kembali secara otomatis kecuali spoke sebelumnya dikeluarkan dengan `lab-agent leave`.
-3. Tunggu status `Ready`, periksa `hubctl vms`, lalu verifikasi container host dan aplikasi di portal. VM tamu yang dikonfigurasi untuk berjalan akan menyala kembali. VM yang sengaja dihentikan perlu dinyalakan lewat portal atau Cloud API.
-4. Jika guest sempat dibangun ulang di spoke lain dan pengawas tidak berjalan, hentikan salinan lamanya dari root repo.
+   The agent rejoins automatically unless the spoke was taken out earlier with `lab-agent leave`.
+3. Wait for the `Ready` status, check `hubctl vms`, then verify the container hosts and applications in the portal. Guest VMs that are configured to run start again. VMs that were stopped on purpose have to be started through the portal or the Cloud API.
+4. If guests were rebuilt on another spoke in the meantime and the watcher is not running, stop their old copies from the repository root.
 
    ```bash
    sudo --preserve-env=VDC_API,VDC_USER,VDC_PASS \
      cloud2023/iac-lab/.venv/bin/python provider/recovery/failover.py fence hv102
    ```
 
-## Laptop atau disknya hilang permanen
+## The laptop or its disk is permanently lost
 
-1. **Isolasi spoke lama** sebelum membersihkan registrasi. Pastikan VM tetap mati atau laptop terputus dari jaringan underlay. Untuk laptop WireGuard, cabut peer dengan `sudo ./cluster.sh host remote del HOST_ID`. Catat layanan terdampak, alamat, dan cadangan yang tersedia.
-2. **Siapkan kapasitas.** [Tambahkan spoke pengganti](add-laptop.md). Jika router PaaS masih berjalan di spoke lain, periksa apakah trafik mencapai replika yang tersisa.
-3. **Bangun ulang otomatis bila memungkinkan.** Dari root repo, perintah ini menampilkan daftar guest dan meminta konfirmasi. Tambahkan `--dry-run` untuk hanya melihat rencananya.
+1. **Isolate the old spoke** before you clean up registrations. Make sure the VM stays off or the laptop is disconnected from the underlay network. For a WireGuard laptop, remove the peer with `sudo ./cluster.sh host remote del HOST_ID`. Record the affected services, the addresses, and the available backups.
+2. **Provide capacity.** [Add a replacement spoke](add-laptop.md). If the PaaS router still runs on another spoke, check whether traffic reaches the remaining replicas.
+3. **Rebuild automatically where possible.** From the repository root, this command shows the list of guests and asks for confirmation. Add `--dry-run` to only see the plan.
 
    ```bash
    cloud2023/iac-lab/.venv/bin/python provider/recovery/failover.py evacuate hv102
    ```
 
-4. **Atau bangun ulang manual**, dengan persetujuan tenant terdampak.
-   - Hapus catatan container atau stack yang hilang melalui portal CaaS, lalu catatan container host melalui menu **Container hosts**. `scale-down.sh` tidak bisa dipakai karena membutuhkan host yang masih terjangkau.
-   - Untuk VM IaaS, hapus registrasi VM yang hilang lewat Cloud API atau portal dan pastikan job selesai. Disknya bisa masih tertinggal pada spoke lama.
-   - Terapkan ulang manifest tenant dan pulihkan data dari cadangan. Jika router PaaS masih berjalan, jalankan `paas scale APP COUNT` atau terapkan manifest aplikasi. Jika router hilang, deploy ulang dari image dan konfigurasi tersimpan, lalu verifikasi URL baru.
-5. **Lepas keanggotaan** setelah jumlah VM tamu terdaftar pada spoke lama nol.
+4. **Or rebuild by hand**, with the agreement of the affected tenants.
+   - Delete the records of the lost containers or stacks through the CaaS portal, then the container host records in the **Container hosts** menu. `scale-down.sh` cannot be used because it needs a host that can still be reached.
+   - For IaaS VMs, delete the registration of the lost VM through the Cloud API or the portal and make sure the job finishes. Its disk may still be on the old spoke.
+   - Apply the tenant's manifest again and restore the data from a backup. If the PaaS router is still running, run `paas scale APP COUNT` or apply the application manifest. If the router is lost, redeploy from the image and the saved configuration, then verify the new URL.
+5. **Remove the membership** once no guest VMs are registered on the old spoke.
 
    ```bash
    sudo ./cluster.sh hubctl node del hv102
    ```
 
-6. **Jika laptop lama kembali,** pertahankan isolasinya sampai VM spoke dibangun ulang atau disk VM tamu lama selesai ditangani. Gunakan identitas spoke yang belum terpakai selama pengganti masih aktif. Peer WireGuard yang sudah dicabut memerlukan bundel baru.
+6. **If the old laptop comes back,** keep it isolated until the spoke VM has been rebuilt or the disks of the old guest VMs have been dealt with. Use an unused spoke identity while the replacement is still active. A WireGuard peer that was removed needs a new bundle.
 
-## Verifikasi
+## Verification
 
-Pengganti berstatus `Ready`, jumlah VM tamu dan container sesuai, replika PaaS berada pada spoke berbeda, dan endpoint kampus berfungsi. Catat waktu pemulihan dan URL akhir. Untuk pemulihan otomatis, `recovery_seconds` ada di `provider/recovery/state/incidents/<ID>/incident.json`.
+The replacement is `Ready`, the number of guest VMs and containers is correct, the PaaS replicas are on different spokes, and the campus endpoints work. Record the recovery time and the final URLs. For automatic recovery, `recovery_seconds` is in `provider/recovery/state/incidents/<ID>/incident.json`.
 
-## Simulasi
+## Drills
 
-- **Penggabungan kembali.** Buat VM tamu uji pada spoke uji, lalu hentikan spoke dari PC tempatnya berjalan. Tunggu `NotReady`, nyalakan spoke yang sama, dan pastikan VM tamu serta endpoint semula tersedia. Jika pengawas aktif, sambungkan kembali sebelum masa tunggu habis. Biarkan hub tetap berjalan.
-- **Penggantian.** Gunakan data yang boleh dihapus pada spoke uji terpisah. Praktikkan pemulihan kehilangan permanen dengan spoke cadangan, lalu verifikasi aplikasi dan data sebelum menonaktifkan sumber daya uji yang lama. [Langkah uji failover](../recovery/README.md#6-uji-rehearsal-di-cluster)
+- **Rejoining.** Create a test guest VM on a test spoke, then stop the spoke from the PC it runs on. Wait for `NotReady`, start the same spoke, and make sure the guest VM and its original endpoint are available. If the watcher is on, reconnect before the grace period ends. Keep the hub running.
+- **Replacement.** Use disposable data on a separate test spoke. Practice recovery from a permanent loss with a spare spoke, then verify the applications and data before you shut down the old test resources. [Failover rehearsal steps](../recovery/README.md#6-rehearsal-on-the-cluster)

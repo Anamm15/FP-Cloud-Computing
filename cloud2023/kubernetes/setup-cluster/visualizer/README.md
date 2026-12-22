@@ -1,4 +1,4 @@
-jalankan
+Run:
 
 ./start.sh
 
