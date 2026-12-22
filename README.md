@@ -62,9 +62,9 @@ provider/ (catalog, meter, scale-down, scheduler, recovery) ──┘        clo
 
 These folders refer to each other through relative paths, so keep them together in one checkout. For example, `cluster.sh` reads `provider/cluster.conf`, the portal reads `provider/catalog` and `provider/meter`, the PaaS and recovery use `cloud2023/iac-lab/vdc_api.py`, and the Cloud API reads the worker key in `paas/`.
 
-## Updating the saas/ copy
+## SaaS Copy
 
-`saas/` was copied from `Anamm15/vdc-notes` at commit `7127e1f` without its Git history, so that its contents are stored in this repository. The only difference is that `saas/README.md` and `saas/deploy/README.md` are translated into English here. Application and CI/CD pipeline changes are still made in that repository, and the workflow in `saas/.github/` does not run from here. After a change there, replace the contents of `saas/` with the new version, keep or redo the English READMEs, and update the commit above.
+`saas/` was copied from `Anamm15/vdc-notes` at commit `7127e1f` without its Git history because we separated repository for GitHub Runner. After a change there, replace the contents of saas/ with the new version, keep or redo the English READMEs, and update the commit above.
 
 ## Moving a running deployment
 
